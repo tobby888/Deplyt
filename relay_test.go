@@ -330,15 +330,14 @@ func expectSSHCommand(listener net.Listener, config *ssh.ServerConfig, verify fu
 func makeTestNativeBundle(t *testing.T, entries map[string][]byte, extra func(*tar.Writer)) []byte {
 	t.Helper()
 	if entries == nil {
+		// The companion libraries PhotoLib CI ships since PhotoLib #214 (no font / JPEG / LCMS).
 		entries = map[string][]byte{
 			"photolib":             append([]byte{0x7f, 'E', 'L', 'F'}, []byte("test-native-elf")...),
 			"libawt.so":            []byte("so-data"),
 			"libawt_headless.so":   []byte("so-data"),
-			"libfontmanager.so":    []byte("so-data"),
+			"libawt_xawt.so":       []byte("so-data"),
 			"libjava.so":           []byte("so-data"),
-			"libjavajpeg.so":       []byte("so-data"),
 			"libjvm.so":            []byte("so-data"),
-			"liblcms.so":           []byte("so-data"),
 			"libmanagement_ext.so": []byte("so-data"),
 		}
 	}
@@ -395,9 +394,17 @@ func TestRelayRejectsInvalidNativeUploads(t *testing.T) {
 		"liblcms.so":           []byte("so"),
 		"libmanagement_ext.so": []byte("so"),
 	}, nil)
-	missingLib := makeTestNativeBundle(t, map[string][]byte{
-		"photolib":  append([]byte{0x7f, 'E', 'L', 'F'}, []byte("elf")...),
+	missingExecutable := makeTestNativeBundle(t, map[string][]byte{
 		"libawt.so": []byte("so"),
+		"libjvm.so": []byte("so"),
+	}, nil)
+	unexpectedEntry := makeTestNativeBundle(t, map[string][]byte{
+		"photolib":  append([]byte{0x7f, 'E', 'L', 'F'}, []byte("elf")...),
+		"README.md": []byte("not a library"),
+	}, nil)
+	emptyLib := makeTestNativeBundle(t, map[string][]byte{
+		"photolib":  append([]byte{0x7f, 'E', 'L', 'F'}, []byte("elf")...),
+		"libjvm.so": {},
 	}, nil)
 	pathTraversal := makeTestNativeBundle(t, nil, func(tw *tar.Writer) {
 		if err := tw.WriteHeader(&tar.Header{Name: "../evil.so", Mode: 0644, Size: 2, Typeflag: tar.TypeReg}); err != nil {
@@ -444,8 +451,14 @@ func TestRelayRejectsInvalidNativeUploads(t *testing.T) {
 		{"non-ELF photolib binary", func() *http.Request {
 			return nativeDeploymentRequest(nonELF, true)
 		}, http.StatusUnprocessableEntity},
-		{"missing accompanying shared library", func() *http.Request {
-			return nativeDeploymentRequest(missingLib, true)
+		{"missing photolib executable", func() *http.Request {
+			return nativeDeploymentRequest(missingExecutable, true)
+		}, http.StatusUnprocessableEntity},
+		{"entry that is neither photolib nor a shared library", func() *http.Request {
+			return nativeDeploymentRequest(unexpectedEntry, true)
+		}, http.StatusUnprocessableEntity},
+		{"empty shared library", func() *http.Request {
+			return nativeDeploymentRequest(emptyLib, true)
 		}, http.StatusUnprocessableEntity},
 		{"path traversal entry in tar", func() *http.Request {
 			return nativeDeploymentRequest(pathTraversal, true)
@@ -460,6 +473,40 @@ func TestRelayRejectsInvalidNativeUploads(t *testing.T) {
 			s.handleDeploy(response, tc.req())
 			if response.Code != tc.status {
 				t.Fatalf("got %d, want %d: %s", response.Code, tc.status, response.Body.String())
+			}
+		})
+	}
+}
+
+// The companion libraries follow what GraalVM links into each PhotoLib build, so bundles from
+// before and after PhotoLib #214 (which dropped AWT fonts / ImageIO JPEG) must both validate.
+func TestValidateNativeBundleAcceptsCompanionLibrariesOfAnyBuild(t *testing.T) {
+	elf := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("elf")...)
+	for name, entries := range map[string]map[string][]byte{
+		"before PhotoLib #214": {
+			"photolib": elf, "libawt.so": []byte("so"), "libawt_headless.so": []byte("so"),
+			"libfontmanager.so": []byte("so"), "libjava.so": []byte("so"), "libjavajpeg.so": []byte("so"),
+			"libjvm.so": []byte("so"), "liblcms.so": []byte("so"), "libmanagement_ext.so": []byte("so"),
+		},
+		"PhotoLib #214 and later": {
+			"photolib": elf, "libawt.so": []byte("so"), "libawt_headless.so": []byte("so"),
+			"libawt_xawt.so": []byte("so"), "libjava.so": []byte("so"), "libjvm.so": []byte("so"),
+			"libmanagement_ext.so": []byte("so"),
+		},
+		"executable only":         {"photolib": elf},
+		"versioned shared object": {"photolib": elf, "libz.so.1": []byte("so")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "bundle-*.tar.gz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if _, err := file.Write(makeTestNativeBundle(t, entries, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateNativeBundle(file); err != nil {
+				t.Fatalf("bundle rejected: %v", err)
 			}
 		})
 	}

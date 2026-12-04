@@ -336,16 +336,13 @@ func validateNativeBundle(file *os.File) error {
 	}
 	defer gz.Close()
 
+	// Only the executable is mandatory. GraalVM emits companion JDK libraries (*.so) solely for the
+	// native code the image really reaches, so their set changes with PhotoLib itself (PhotoLib #214
+	// dropped AWT fonts / ImageIO JPEG and with them libfontmanager.so, libjavajpeg.so and liblcms.so).
+	// PhotoLib CI checks that every companion library's unversioned DT_NEEDED dependencies ship in
+	// the bundle; here every entry must still be a regular, non-empty photolib or *.so file.
 	required := map[string]bool{
-		"photolib":             false,
-		"libawt.so":            false,
-		"libawt_headless.so":   false,
-		"libfontmanager.so":    false,
-		"libjava.so":           false,
-		"libjavajpeg.so":       false,
-		"libjvm.so":            false,
-		"liblcms.so":           false,
-		"libmanagement_ext.so": false,
+		"photolib": false,
 	}
 	seen := make(map[string]bool)
 	reader := tar.NewReader(gz)

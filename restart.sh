@@ -208,7 +208,10 @@ if [[ "$artifact_format" == "native" ]]; then
   fi
   chown -R photolib:photolib "$new_native_dir"
   chmod 755 "$new_native_dir"
-  chmod 644 "$new_native_dir"/*.so
+  companion_libs=("$new_native_dir"/*.so)
+  if (( ${#companion_libs[@]} )); then
+    chmod 644 "${companion_libs[@]}"
+  fi
   chmod 755 "$new_native_dir/photolib"
 else
   chown photolib:photolib "$staged"

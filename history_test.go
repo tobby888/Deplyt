@@ -23,26 +23,42 @@ func TestRollbackReusesArchiveAndRecordsOperator(t *testing.T) {
 	}
 
 	var activated int
-	var syncedTarget string
+	var gotOpts dbSyncOptions
+	var gotStageID string
 	relay := &relay{
 		history: store, logger: slog.New(slog.DiscardHandler),
 		downloadURL: func(_ context.Context, key string) (string, error) {
-			if key != target.Object {
-				t.Errorf("signed the wrong object %s", key)
+			if key == target.Object {
+				return "https://oss.example/signed-artifact", nil
 			}
-			return "https://oss.example/signed", nil
+			if key == dbSnapshotKey(target.ID) {
+				return "https://oss.example/signed-db-restore", nil
+			}
+			t.Errorf("signed unexpected download object %s", key)
+			return "", nil
+		},
+		uploadURL: func(_ context.Context, key string) (string, error) {
+			if strings.HasPrefix(key, dbSnapshotPrefix+"before-rollback-") {
+				return "https://oss.example/signed-before-rollback", nil
+			}
+			if strings.HasPrefix(key, dbSnapshotPrefix) {
+				return "https://oss.example/signed-snapshot-upload", nil
+			}
+			t.Errorf("signed unexpected upload object %s", key)
+			return "", nil
 		},
 		deploy: func(_ context.Context, jar artifact, id, url string, _ *slog.Logger) error {
-			activated++
-			if jar.sha256 != target.SHA256 || jar.name != target.Name ||
-				id == target.ID || url != "https://oss.example/signed" {
-				t.Error("rollback did not reuse the archived artifact with a fresh deployment ID")
-			}
+			t.Error("expected deployWithDBSync to be used when OSS DB sync options are present")
 			return nil
 		},
-		deployWithDBSync: func(_ context.Context, _ artifact, _, _, restoreFrom string, _ *slog.Logger) error {
+		deployWithDBSync: func(_ context.Context, jar artifact, id, url string, opts dbSyncOptions, _ *slog.Logger) error {
 			activated++
-			syncedTarget = restoreFrom
+			gotStageID = id
+			gotOpts = opts
+			if jar.sha256 != target.SHA256 || jar.name != target.Name ||
+				id == target.ID || url != "https://oss.example/signed-artifact" {
+				t.Error("rollback did not reuse the archived artifact with a fresh deployment ID")
+			}
 			return nil
 		},
 	}
@@ -51,8 +67,12 @@ func TestRollbackReusesArchiveAndRecordsOperator(t *testing.T) {
 	w := httptest.NewRecorder()
 	operator := administrator{ID: "10", Username: "alice"}
 	relay.handleRollback(w, request, operator)
-	if w.Code != http.StatusNoContent || activated != 1 || syncedTarget != target.ID {
-		t.Fatalf("rollback failed: %d %s (syncedTarget=%s)", w.Code, w.Body, syncedTarget)
+	if w.Code != http.StatusNoContent || activated != 1 || gotStageID == "" ||
+		gotOpts.restoreFrom != target.ID ||
+		gotOpts.restoreDownloadURL != "https://oss.example/signed-db-restore" ||
+		gotOpts.snapshotUploadURL != "https://oss.example/signed-snapshot-upload" ||
+		gotOpts.beforeRollbackUploadURL != "https://oss.example/signed-before-rollback" {
+		t.Fatalf("rollback failed: %d %s (opts=%+v)", w.Code, w.Body, gotOpts)
 	}
 
 	reopened, err := openHistory(map[string]string{"DEPLOY_STATE_DIR": dir})

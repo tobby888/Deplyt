@@ -50,6 +50,23 @@ func TestOSSProductionEndpoint(t *testing.T) {
 			if err != nil || !strings.HasPrefix(download, "https://"+tc.productionHost+"/"+key+"?") {
 				t.Fatalf("expected a download URL on %s, got %v", tc.productionHost, err)
 			}
+			snapshotKey := dbSnapshotKey("abc123")
+			snapshotUpload, err := archive.uploadURL(t.Context(), snapshotKey)
+			if err != nil || !strings.HasPrefix(snapshotUpload, "https://"+tc.productionHost+"/"+snapshotKey+"?") ||
+				!strings.Contains(snapshotUpload, "x-oss-signature=") {
+				t.Fatalf("expected a snapshot upload URL on %s, got %q (%v)", tc.productionHost, snapshotUpload, err)
+			}
+			snapshotPresign, err := archive.productionClient.Presign(t.Context(), &oss.PutObjectRequest{
+				Bucket:      oss.Ptr("photolib-test"),
+				Key:         oss.Ptr(snapshotKey),
+				ContentType: oss.Ptr("application/gzip"),
+			}, func(options *oss.PresignOptions) { options.Expires = deployTimeout })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := snapshotPresign.SignedHeaders["Content-Type"]; got != "application/gzip" || len(snapshotPresign.SignedHeaders) != 1 {
+				t.Fatalf("unexpected SignedHeaders for snapshot upload: %+v", snapshotPresign.SignedHeaders)
+			}
 			upload, err := archive.uploadClient.Presign(t.Context(), &oss.PutObjectRequest{
 				Bucket: oss.Ptr("photolib-test"), Key: oss.Ptr(key),
 			})

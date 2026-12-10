@@ -63,7 +63,7 @@ curl -fsS http://127.0.0.1:8080/healthz
    每次 CI 上传分配独立 ID，重跑也会保留自己的归档。对象按私有 ACL 写入。部署失败或回滚都保留已上传的对象。
 4. 生产机需提供 `curl`、`bash`、`tar`、`sha256sum`、`flock`、现有的 `maint-on`、`maint-off` 和 `photolib.service`。若切换到原生镜像模式，生产机还需具备与构建环境兼容的 glibc、FreeType（`libfreetype6`）及系统字体。切换 JAR 时目录 `/opt/Photolib` 应仅有一个匹配 `photolib-backend-*.jar` 的运行包；切换到原生镜像时，脚本会将发布包解压到 `/opt/Photolib/native-releases/<运行ID>/`、更新 `/opt/Photolib/native-current` 符号链接，并通过 systemd drop-in（`/etc/systemd/system/photolib.service.d/zzz-deplyt-runtime.conf`，按字典序排在 `override.conf` 之后生效）覆盖 `ExecStart`；切回 JAR 时自动移除该 drop-in 恢复原有 JVM 启动参数。任意切换失败都会自动回滚回切换前的运行模式与数据库快照。
 5. 控制台顶部会展示当前生效的部署模式（`JAR (JVM)` 或 `原生镜像 (Native)`），管理员可一键在 JAR 部署与原生部署之间切换，或在发布历史中选择任意已归档版本执行切换或回滚（`POST /api/deployments/{id}/switch`、`POST /api/deployments/{id}/rollback`）。记录保留原 SHA-256、制品格式、来源提交、运行编号和操作管理员。
-6. **数据库快照与联动回滚**：每次停机切换前（处于 `maint-on` 维护期内），`restart.sh` 自动从生产目录 `.env` 解析 MySQL 连接信息并生成部署前逻辑快照（`.db-snapshot-<部署ID>.sql.gz`）。若新版本启动或状态检查失败，脚本在自动切回原运行模式的同时会自动恢复发版前数据库快照。在控制台对曾上线成功的版本执行回滚或切换时，默认仅切换制品；管理员也可显式勾选「同时回滚数据库到此版本部署前的快照」并输入确认口令，脚本会先将当前数据库备份为 `.db-before-rollback-<运行ID>.sql.gz`，再将数据库与制品同步恢复到目标版本。
+6. **数据库快照与联动回滚**：每次停机切换前（处于 `maint-on` 维护期内），`restart.sh` 自动从生产目录 `.env` 解析 MySQL 连接信息并生成部署前逻辑快照。若新版本启动或状态检查失败，脚本在自动切回原运行模式的同时会自动恢复发版前数据库快照；切换确认成功后，若配置了 OSS 归档凭据，快照将通过预签名 PUT URL 上传至私有 OSS（`deplyt/photolib/db-snapshots/<部署ID>.sql.gz`）并立即删除本地临时文件，不在生产机磁盘残留（未配置 OSS 或上传偶发失败时降级保留在本地并自动轮转保留最新 10 份）。在控制台对曾上线成功的版本执行回滚或切换时，默认仅切换制品；管理员也可显式勾选「同时回滚数据库到此版本部署前的快照」并输入确认口令，脚本会在停服前先从 OSS 下载并校验目标版本快照（兼容本地遗留快照兜底），停服后将当前数据库备份上传至 `deplyt/photolib/db-snapshots/before-rollback-<部署ID>.sql.gz`，再将数据库与制品同步恢复到目标版本。
 
 ## 使用令牌部署 OSS 制品
 

@@ -11,7 +11,18 @@ import (
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 )
 
-const archivePrefix = "deplyt/photolib/"
+const (
+	archivePrefix    = "deplyt/photolib/"
+	dbSnapshotPrefix = archivePrefix + "db-snapshots/"
+)
+
+func dbSnapshotKey(deploymentID string) string {
+	return dbSnapshotPrefix + deploymentID + ".sql.gz"
+}
+
+func dbBeforeRollbackKey(deploymentID string) string {
+	return dbSnapshotPrefix + "before-rollback-" + deploymentID + ".sql.gz"
+}
 
 type jarArchive struct {
 	uploadClient     *oss.Client
@@ -87,6 +98,18 @@ func (a jarArchive) upload(ctx context.Context, key, sha256 string, file *os.Fil
 func (a jarArchive) downloadURL(ctx context.Context, key string) (string, error) {
 	result, err := a.productionClient.Presign(ctx, &oss.GetObjectRequest{Bucket: oss.Ptr(a.bucket), Key: oss.Ptr(key)},
 		func(options *oss.PresignOptions) { options.Expires = deployTimeout })
+	if err != nil {
+		return "", err
+	}
+	return result.URL, nil
+}
+
+func (a jarArchive) uploadURL(ctx context.Context, key string) (string, error) {
+	result, err := a.productionClient.Presign(ctx, &oss.PutObjectRequest{
+		Bucket:      oss.Ptr(a.bucket),
+		Key:         oss.Ptr(key),
+		ContentType: oss.Ptr("application/gzip"),
+	}, func(options *oss.PresignOptions) { options.Expires = deployTimeout })
 	if err != nil {
 		return "", err
 	}

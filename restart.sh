@@ -23,7 +23,13 @@ fi
 
 deployment_id="${DEPLOY_ID:-${RUN_ID%-[0-9]*}}"
 restore_db_from="${RESTORE_DB_FROM:-}"
+db_snapshot_upload_url="${DB_SNAPSHOT_UPLOAD_URL:-}"
+db_restore_url="${DB_RESTORE_URL:-}"
+db_before_rollback_upload_url="${DB_BEFORE_ROLLBACK_UPLOAD_URL:-}"
+local_snapshot_keep="${DB_SNAPSHOT_LOCAL_KEEP:-10}"
 pre_switch_db=".db-before-$RUN_ID.sql.gz"
+db_restore_tmp=".db-restore-$RUN_ID.sql.gz"
+restore_source_file=""
 db_snapshot_ready=0
 
 dropin_dir="/etc/systemd/system/photolib.service.d"
@@ -45,10 +51,57 @@ if (( ${#previous[@]} > 1 )); then
   exit 1
 fi
 
-if [[ -n "$restore_db_from" && ! -f ".db-snapshot-$restore_db_from.sql.gz" ]]; then
-  echo "未找到目标版本 ($restore_db_from) 的数据库快照，无法执行数据库同步回滚" >&2
-  rm -f -- "$staged"
-  exit 1
+upload_snapshot_to_oss() {
+  local source_file="$1" upload_url="$2"
+  [[ -f "$source_file" && -n "$upload_url" ]] || return 1
+  printf 'url = "%s"\n' "$upload_url" | curl -q --silent --show-error --fail --proto '=https' \
+    --connect-timeout 20 --max-time 600 \
+    --request PUT \
+    --header 'Content-Type: application/gzip' \
+    --upload-file "$source_file" \
+    --config - >/dev/null
+}
+
+download_snapshot_from_oss() {
+  local download_url="$1" target_file="$2"
+  [[ -n "$download_url" ]] || return 1
+  (
+    umask 077
+    printf 'url = "%s"\n' "$download_url" | curl -q --silent --show-error --fail --proto '=https' \
+      --connect-timeout 20 --max-time 600 \
+      --config - --output "$target_file"
+  ) && [[ -s "$target_file" ]] && gzip -t "$target_file" >/dev/null 2>&1 && {
+    chmod 600 "$target_file"
+    return 0
+  }
+  rm -f -- "$target_file"
+  return 1
+}
+
+prune_local_snapshots() {
+  local pattern="$1" keep="$2" count=0 file
+  [[ "$keep" =~ ^[0-9]+$ ]] || keep=10
+  local matches=( $pattern )
+  (( ${#matches[@]} > keep )) || return 0
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    count=$((count + 1))
+    if (( count > keep )); then
+      rm -f -- "$file"
+    fi
+  done < <(ls -1t -- "${matches[@]}" 2>/dev/null || true)
+}
+
+if [[ -n "$restore_db_from" ]]; then
+  if [[ -n "$db_restore_url" ]] && download_snapshot_from_oss "$db_restore_url" "$db_restore_tmp"; then
+    restore_source_file="$db_restore_tmp"
+  elif [[ -f ".db-snapshot-$restore_db_from.sql.gz" ]]; then
+    restore_source_file=".db-snapshot-$restore_db_from.sql.gz"
+  else
+    echo "未找到目标版本 ($restore_db_from) 的数据库快照（OSS 与本地均不可用），无法执行数据库同步回滚" >&2
+    rm -f -- "$staged" "$db_restore_tmp"
+    exit 1
+  fi
 fi
 
 prev_mode="jar"
@@ -185,7 +238,7 @@ finish() {
   if (( ! activated )) && [[ -n "$new_native_dir" ]]; then
     rm -rf -- "$new_native_dir"
   fi
-  rm -f -- "$staged" "$pre_switch_db" "$backup_dropin" ${tmp_dropin:+"$tmp_dropin"}
+  rm -f -- "$staged" "$pre_switch_db" "$db_restore_tmp" "$backup_dropin" ${tmp_dropin:+"$tmp_dropin"}
   if (( maintenance )); then
     bash -ic 'maint-off' </dev/null || status=1
   fi
@@ -230,9 +283,18 @@ fi
 
 if [[ -n "$restore_db_from" ]]; then
   if (( db_snapshot_ready )); then
-    cp -f -- "$pre_switch_db" ".db-before-rollback-$RUN_ID.sql.gz"
+    if [[ -n "$db_before_rollback_upload_url" ]] && upload_snapshot_to_oss "$pre_switch_db" "$db_before_rollback_upload_url"; then
+      :
+    else
+      if [[ -n "$db_before_rollback_upload_url" ]]; then
+        echo "警告：上传回滚前数据库快照到 OSS 失败，已降级保留在本地" >&2
+      fi
+      cp -f -- "$pre_switch_db" ".db-before-rollback-$RUN_ID.sql.gz"
+      chmod 600 ".db-before-rollback-$RUN_ID.sql.gz"
+      prune_local_snapshots '.db-before-rollback-*.sql.gz' "$local_snapshot_keep"
+    fi
   fi
-  if ! restore_database ".db-snapshot-$restore_db_from.sql.gz"; then
+  if ! restore_database "$restore_source_file"; then
     echo "恢复目标版本 ($restore_db_from) 的数据库快照失败" >&2
     exit 1
   fi
@@ -273,7 +335,18 @@ if ! systemctl is-active --quiet photolib; then
 fi
 activated=1
 if (( db_snapshot_ready )) && [[ -f "$pre_switch_db" ]]; then
-  mv -f -- "$pre_switch_db" ".db-snapshot-$deployment_id.sql.gz"
+  if [[ -n "$db_snapshot_upload_url" ]]; then
+    if upload_snapshot_to_oss "$pre_switch_db" "$db_snapshot_upload_url"; then
+      rm -f -- "$pre_switch_db"
+    else
+      echo "警告：上传发版前数据库快照到 OSS 失败，已降级保留在本地" >&2
+      mv -f -- "$pre_switch_db" ".db-snapshot-$deployment_id.sql.gz"
+      prune_local_snapshots '.db-snapshot-*.sql.gz' "$local_snapshot_keep"
+    fi
+  else
+    mv -f -- "$pre_switch_db" ".db-snapshot-$deployment_id.sql.gz"
+    prune_local_snapshots '.db-snapshot-*.sql.gz' "$local_snapshot_keep"
+  fi
 fi
 rm -f -- "$backup" "$backup_dropin"
 if [[ "$artifact_format" == "native" ]]; then

@@ -65,6 +65,7 @@ func run(logger *slog.Logger) error {
 	if cfg.archive.uploadClient != nil {
 		relay.archive = cfg.archive.upload
 		relay.downloadURL = cfg.archive.downloadURL
+		relay.uploadURL = cfg.archive.uploadURL
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {

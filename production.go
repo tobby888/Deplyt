@@ -33,13 +33,68 @@ type productionServer struct {
 	hostKey  ssh.PublicKey
 }
 
-func (p productionServer) deploy(ctx context.Context, jar artifact, stageID, downloadURL string, logger *slog.Logger) error {
-	return p.deployWithOptions(ctx, jar, stageID, downloadURL, "", logger)
+type dbSyncOptions struct {
+	snapshotUploadURL       string
+	restoreFrom             string
+	restoreDownloadURL      string
+	beforeRollbackUploadURL string
 }
 
-func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, stageID, downloadURL, restoreDBFrom string, logger *slog.Logger) error {
+func (o dbSyncOptions) hasAny() bool {
+	return o.snapshotUploadURL != "" || o.restoreFrom != "" || o.restoreDownloadURL != "" || o.beforeRollbackUploadURL != ""
+}
+
+func validatePresignedTransferURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if _, err := parseHTTPSEndpoint(raw); err != nil {
+		return err
+	}
+	if strings.ContainsAny(raw, "'\"\\\r\n\x00") {
+		return errors.New("presigned URL contains unsafe characters")
+	}
+	return nil
+}
+
+func buildRestartScript(opts dbSyncOptions) (string, error) {
+	base := strings.ReplaceAll(restartScript, "\r\n", "\n")
+	if opts.snapshotUploadURL == "" && opts.restoreDownloadURL == "" && opts.beforeRollbackUploadURL == "" {
+		return base, nil
+	}
+	var prefix strings.Builder
+	for _, entry := range []struct {
+		name  string
+		value string
+	}{
+		{"DB_SNAPSHOT_UPLOAD_URL", opts.snapshotUploadURL},
+		{"DB_RESTORE_URL", opts.restoreDownloadURL},
+		{"DB_BEFORE_ROLLBACK_UPLOAD_URL", opts.beforeRollbackUploadURL},
+	} {
+		if entry.value == "" {
+			continue
+		}
+		if err := validatePresignedTransferURL(entry.value); err != nil {
+			return "", fmt.Errorf("invalid %s: %w", entry.name, err)
+		}
+		// Keep presigned URLs on SSH stdin rather than in remote command arguments.
+		fmt.Fprintf(&prefix, "%s='%s'\n", entry.name, entry.value)
+	}
+	prefix.WriteString(base)
+	return prefix.String(), nil
+}
+
+func (p productionServer) deploy(ctx context.Context, jar artifact, stageID, downloadURL string, logger *slog.Logger) error {
+	return p.deployWithOptions(ctx, jar, stageID, downloadURL, dbSyncOptions{}, logger)
+}
+
+func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, stageID, downloadURL string, opts dbSyncOptions, logger *slog.Logger) error {
 	// The presigned URL is sent over SSH stdin, outside the command, curl arguments, and logs.
 	curlConfig := fmt.Sprintf("url = %q\n", downloadURL)
+	script, err := buildRestartScript(opts)
+	if err != nil {
+		return err
+	}
 	format := jar.effectiveFormat()
 	stagedExt := ".jar"
 	if format == artifactFormatNative {
@@ -66,11 +121,10 @@ func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, s
 			logger.Info("production artifact transferred and verified", "attempt", attempt, "format", format)
 			command := fmt.Sprintf("DEPLOY_DIR='%s' ARTIFACT_FORMAT='%s' ARTIFACT_NAME='%s' JAR_NAME='%s' RUN_ID='%s' bash -s",
 				productionDir, format, jar.name, jar.name, runID)
-			if restoreDBFrom != "" {
+			if opts.restoreFrom != "" {
 				command = fmt.Sprintf("DEPLOY_DIR='%s' ARTIFACT_FORMAT='%s' ARTIFACT_NAME='%s' JAR_NAME='%s' RUN_ID='%s' RESTORE_DB_FROM='%s' bash -s",
-					productionDir, format, jar.name, jar.name, runID, restoreDBFrom)
+					productionDir, format, jar.name, jar.name, runID, opts.restoreFrom)
 			}
-			script := strings.ReplaceAll(restartScript, "\r\n", "\n")
 			output, err := p.run(ctx, sshRestartTimeout, command, strings.NewReader(script))
 			if err != nil {
 				return fmt.Errorf("switch artifact and restart photolib: %w; output: %s", err, output)

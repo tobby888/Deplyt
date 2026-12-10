@@ -85,8 +85,9 @@ type relay struct {
 	logger           *slog.Logger
 	archive          func(context.Context, string, string, *os.File) error
 	downloadURL      func(context.Context, string) (string, error)
+	uploadURL        func(context.Context, string) (string, error)
 	deploy           func(context.Context, artifact, string, string, *slog.Logger) error
-	deployWithDBSync func(context.Context, artifact, string, string, string, *slog.Logger) error
+	deployWithDBSync func(context.Context, artifact, string, string, dbSyncOptions, *slog.Logger) error
 	mu               sync.Mutex
 	history          history
 }
@@ -292,8 +293,31 @@ func (s *relay) activateWithOptions(ctx context.Context, jar artifact, stageID, 
 	if err != nil {
 		return errors.New("cannot sign OSS download")
 	}
-	if restoreDBFrom != "" && s.deployWithDBSync != nil {
-		return s.deployWithDBSync(ctx, jar, stageID, downloadURL, restoreDBFrom, logger)
+	var opts dbSyncOptions
+	if s.uploadURL != nil {
+		snapshotURL, err := s.uploadURL(ctx, dbSnapshotKey(stageID))
+		if err != nil {
+			return errors.New("cannot sign OSS database snapshot upload")
+		}
+		opts.snapshotUploadURL = snapshotURL
+	}
+	if restoreDBFrom != "" {
+		opts.restoreFrom = restoreDBFrom
+		restoreURL, err := s.downloadURL(ctx, dbSnapshotKey(restoreDBFrom))
+		if err != nil {
+			return errors.New("cannot sign OSS database snapshot download")
+		}
+		opts.restoreDownloadURL = restoreURL
+		if s.uploadURL != nil {
+			beforeRollbackURL, err := s.uploadURL(ctx, dbBeforeRollbackKey(stageID))
+			if err != nil {
+				return errors.New("cannot sign OSS pre-rollback snapshot upload")
+			}
+			opts.beforeRollbackUploadURL = beforeRollbackURL
+		}
+	}
+	if opts.hasAny() && s.deployWithDBSync != nil {
+		return s.deployWithDBSync(ctx, jar, stageID, downloadURL, opts, logger)
 	}
 	return s.deploy(ctx, jar, stageID, downloadURL, logger)
 }

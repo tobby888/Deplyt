@@ -602,3 +602,204 @@ func TestSSHRejectsUntrustedHost(t *testing.T) {
 		t.Fatal("unexpected successful SSH connection")
 	}
 }
+
+func TestRelayInjectsOSSDBSnapshotUploadURLViaSSHStdin(t *testing.T) {
+	data := makeTestJAR(t)
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewSignerFromKey(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server := &ssh.ServerConfig{NoClientAuth: true}
+	server.AddHostKey(key)
+	tcp := listener.(*net.TCPListener)
+	_ = tcp.SetDeadline(time.Now().Add(5 * time.Second))
+
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	result := make(chan error, 1)
+	go func() {
+		var runID, jarName, deploymentID string
+		if err := expectSSHCommand(listener, server, func(command string, body []byte) error {
+			match := regexp.MustCompile(`\.upload-([A-Za-z0-9-]+)\.jar`).FindStringSubmatch(command)
+			if len(match) != 2 {
+				return fmt.Errorf("unexpected download command: %q", command)
+			}
+			runID = match[1]
+			deploymentID = strings.TrimSuffix(runID, "-1")
+			jarName = "photolib-backend-12345-" + deploymentID + "-" + digest + ".jar"
+			return nil
+		}); err != nil {
+			_ = listener.Close()
+			result <- err
+			return
+		}
+		result <- expectSSHCommand(listener, server, func(command string, body []byte) error {
+			wantCmd := fmt.Sprintf("DEPLOY_DIR='/opt/Photolib' ARTIFACT_FORMAT='jar' ARTIFACT_NAME='%s' JAR_NAME='%s' RUN_ID='%s' bash -s", jarName, jarName, runID)
+			if command != wantCmd {
+				return fmt.Errorf("unexpected restart command: %q", command)
+			}
+			if strings.Contains(command, "x-oss-signature") || strings.Contains(command, "db-snapshots") {
+				return fmt.Errorf("presigned URL leaked into SSH command: %q", command)
+			}
+			script := string(body)
+			wantPrefix := "DB_SNAPSHOT_UPLOAD_URL='https://photolib-test.oss-cn-hangzhou-internal.aliyuncs.com/" + dbSnapshotKey(deploymentID) + "?"
+			if !strings.HasPrefix(script, wantPrefix) || !strings.Contains(script, "x-oss-signature=") {
+				return fmt.Errorf("expected DB_SNAPSHOT_UPLOAD_URL prefix in stdin script, got: %.200s", script)
+			}
+			if !strings.HasSuffix(script, strings.ReplaceAll(restartScript, "\r\n", "\n")) {
+				return fmt.Errorf("restart script body mismatch")
+			}
+			return nil
+		})
+	}()
+
+	archiveClient := jarArchive{
+		bucket: "photolib-test",
+		uploadClient: oss.NewClient(oss.LoadDefaultConfig().WithRegion("cn-hangzhou").
+			WithUseAccelerateEndpoint(true).
+			WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-key", "test-secret")).
+			WithHttpClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			})})),
+		productionClient: oss.NewClient(oss.LoadDefaultConfig().WithRegion("cn-hangzhou").
+			WithEndpoint("https://oss-cn-hangzhou-internal.aliyuncs.com").
+			WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-key", "test-secret"))),
+	}
+	prod := productionServer{address: listener.Addr().String(), hostKey: key.PublicKey(), user: "root"}
+	handler := &relay{
+		token:            testToken,
+		maxSize:          maxJARSize,
+		logger:           slog.New(slog.DiscardHandler),
+		history:          history(t.TempDir()),
+		archive:          archiveClient.upload,
+		downloadURL:      archiveClient.downloadURL,
+		uploadURL:        archiveClient.uploadURL,
+		deploy:           prod.deploy,
+		deployWithDBSync: prod.deployWithOptions,
+	}
+	response := httptest.NewRecorder()
+	handler.handleDeploy(response, deploymentRequest(data))
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestRollbackWithDBSyncInjectsAllOSSSnapshotURLsViaSSHStdin(t *testing.T) {
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewSignerFromKey(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server := &ssh.ServerConfig{NoClientAuth: true}
+	server.AddHostKey(key)
+	tcp := listener.(*net.TCPListener)
+	_ = tcp.SetDeadline(time.Now().Add(5 * time.Second))
+
+	dir := t.TempDir()
+	store := history(dir)
+	target := deployment{
+		ID: strings.Repeat("a", 26), Name: testJARName, Object: archivePrefix + testJARName,
+		SHA256: strings.Repeat("1", 64), Status: "succeeded", Archived: true,
+		Kind: "deploy", Run: "12345", Commit: strings.Repeat("a", 40), Started: time.Now().Add(-time.Hour),
+	}
+	if err := store.save(target); err != nil {
+		t.Fatal(err)
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		var runID, rollbackID string
+		if err := expectSSHCommand(listener, server, func(command string, body []byte) error {
+			match := regexp.MustCompile(`\.upload-([A-Za-z0-9-]+)\.jar`).FindStringSubmatch(command)
+			if len(match) != 2 {
+				return fmt.Errorf("unexpected artifact download command: %q", command)
+			}
+			runID = match[1]
+			rollbackID = strings.TrimSuffix(runID, "-1")
+			return nil
+		}); err != nil {
+			_ = listener.Close()
+			result <- err
+			return
+		}
+		result <- expectSSHCommand(listener, server, func(command string, body []byte) error {
+			wantCmd := fmt.Sprintf("DEPLOY_DIR='/opt/Photolib' ARTIFACT_FORMAT='jar' ARTIFACT_NAME='%s' JAR_NAME='%s' RUN_ID='%s' RESTORE_DB_FROM='%s' bash -s",
+				target.Name, target.Name, runID, target.ID)
+			if command != wantCmd {
+				return fmt.Errorf("unexpected rollback command: %q", command)
+			}
+			if strings.Contains(command, "x-oss-signature") || strings.Contains(command, "https://") {
+				return fmt.Errorf("presigned URL leaked into SSH command: %q", command)
+			}
+			script := string(body)
+			for _, want := range []string{
+				"DB_SNAPSHOT_UPLOAD_URL='https://photolib-test.oss-cn-hangzhou-internal.aliyuncs.com/" + dbSnapshotKey(rollbackID) + "?",
+				"DB_RESTORE_URL='https://photolib-test.oss-cn-hangzhou-internal.aliyuncs.com/" + dbSnapshotKey(target.ID) + "?",
+				"DB_BEFORE_ROLLBACK_UPLOAD_URL='https://photolib-test.oss-cn-hangzhou-internal.aliyuncs.com/" + dbBeforeRollbackKey(rollbackID) + "?",
+			} {
+				if !strings.Contains(script, want) {
+					return fmt.Errorf("missing expected env injection %q in script header", want)
+				}
+			}
+			return nil
+		})
+	}()
+
+	archiveClient := jarArchive{
+		bucket: "photolib-test",
+		productionClient: oss.NewClient(oss.LoadDefaultConfig().WithRegion("cn-hangzhou").
+			WithEndpoint("https://oss-cn-hangzhou-internal.aliyuncs.com").
+			WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-key", "test-secret"))),
+	}
+	prod := productionServer{address: listener.Addr().String(), hostKey: key.PublicKey(), user: "root"}
+	handler := &relay{
+		history:          store,
+		logger:           slog.New(slog.DiscardHandler),
+		downloadURL:      archiveClient.downloadURL,
+		uploadURL:        archiveClient.uploadURL,
+		deploy:           prod.deploy,
+		deployWithDBSync: prod.deployWithOptions,
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/deployments/"+target.ID+"/rollback", strings.NewReader(`{"restoreDatabase":true}`))
+	req.SetPathValue("id", target.ID)
+	w := httptest.NewRecorder()
+	handler.handleRollback(w, req, administrator{ID: "1", Username: "admin"})
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestBuildRestartScriptRejectsUnsafeURL(t *testing.T) {
+	for _, bad := range []string{
+		"http://insecure.example/a.sql.gz",
+		"https://oss.example/a.sql.gz'$(whoami)'",
+		"https://oss.example/a.sql.gz\nid",
+		`https://oss.example/a.sql.gz"bad`,
+	} {
+		if _, err := buildRestartScript(dbSyncOptions{snapshotUploadURL: bad}); err == nil {
+			t.Errorf("expected error for unsafe URL %q", bad)
+		}
+	}
+}

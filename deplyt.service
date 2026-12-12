@@ -1,17 +1,18 @@
 [Unit]
-Description=PhotoLib deployment relay
+Description=PhotoLib deployment controller
 Wants=network-online.target
 After=network-online.target
 
 [Service]
-User=deplyt
-Group=deplyt
+# Same-host deployment runs restart.sh directly against /opt/Photolib and photolib.service.
+# For a remote SSH relay host, switch User/Group back to deplyt and enable NoNewPrivileges=true.
+User=root
+Group=root
 WorkingDirectory=/opt/deplyt
 ExecStart=/opt/deplyt/deplyt
 StateDirectory=deplyt
 StateDirectoryMode=0700
 PrivateTmp=true
-NoNewPrivileges=true
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=60min

@@ -10,10 +10,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"regexp"
@@ -30,6 +32,7 @@ const (
 var (
 	jarNamePattern     = regexp.MustCompile(`^photolib-backend-[A-Za-z0-9][A-Za-z0-9._+-]{0,159}\.jar$`)
 	nativeNamePattern  = regexp.MustCompile(`^photolib-native-[A-Za-z0-9][A-Za-z0-9._+-]{0,159}\.tar\.gz$`)
+	uploadEntryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,199}$`)
 	bundleEntryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
 	runIDPattern       = regexp.MustCompile(`^[0-9]{1,20}$`)
 )
@@ -79,25 +82,106 @@ func validArtifactName(format, name string) bool {
 	return jarNamePattern.MatchString(name)
 }
 
+func validDeployOSSObject(format, key string) bool {
+	if strings.Contains(key, "..") || strings.ContainsAny(key, "\\ \t\r\n\x00") {
+		return false
+	}
+	suffix := ".jar"
+	if format == artifactFormatNative {
+		suffix = ".tar.gz"
+	}
+	if entry, ok := strings.CutPrefix(key, uploadStagingPrefix); ok {
+		return !strings.Contains(entry, "/") && strings.HasSuffix(entry, suffix) && uploadEntryPattern.MatchString(entry)
+	}
+	if entry, ok := strings.CutPrefix(key, archivePrefix); ok {
+		return !strings.Contains(entry, "/") && validArtifactName(format, entry)
+	}
+	return false
+}
+
 type relay struct {
 	token            string
 	maxSize          int64
 	logger           *slog.Logger
+	localDeploy      bool
 	archive          func(context.Context, string, string, *os.File) error
 	downloadURL      func(context.Context, string) (string, error)
 	uploadURL        func(context.Context, string) (string, error)
+	presignUploadURL func(context.Context, string, string) (string, error)
+	openObject       func(context.Context, string) (io.ReadCloser, error)
+	copyArchive      func(context.Context, string, string, string) error
+	deleteObject     func(context.Context, string) error
+	putState         func(context.Context, string, []byte) error
 	deploy           func(context.Context, artifact, string, string, *slog.Logger) error
 	deployWithDBSync func(context.Context, artifact, string, string, dbSyncOptions, *slog.Logger) error
 	mu               sync.Mutex
 	history          history
 }
 
-func (s *relay) handleDeploy(w http.ResponseWriter, r *http.Request) {
+func (s *relay) authorizedDeployToken(r *http.Request) bool {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	presented, expected := sha256.Sum256([]byte(token)), sha256.Sum256([]byte(s.token))
-	if !ok || subtle.ConstantTimeCompare(presented[:], expected[:]) != 1 {
+	return ok && subtle.ConstantTimeCompare(presented[:], expected[:]) == 1
+}
+
+func (s *relay) handleUploadURL(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizedDeployToken(r) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "invalid deployment token", http.StatusUnauthorized)
+		return
+	}
+	if s.presignUploadURL == nil {
+		http.Error(w, "OSS archive credentials are not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Name   string `json:"name"`
+		Format string `json:"format"`
+		RunID  string `json:"runId"`
+	}
+	body := http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		http.Error(w, "invalid upload URL request", http.StatusBadRequest)
+		return
+	}
+	format, formatOK := parseArtifactFormat(req.Format)
+	if !formatOK || !validArtifactName(format, req.Name) || !runIDPattern.MatchString(req.RunID) {
+		http.Error(w, "invalid artifact metadata or workflow run ID", http.StatusBadRequest)
+		return
+	}
+	ext := ".jar"
+	if format == artifactFormatNative {
+		ext = ".tar.gz"
+	}
+	key := fmt.Sprintf("%s%s-%s%s", uploadStagingPrefix, req.RunID, strings.ToLower(rand.Text()), ext)
+	contentType := archiveContentType(key)
+	uploadURL, err := s.presignUploadURL(r.Context(), key, contentType)
+	if err != nil {
+		s.logger.Error("sign OSS edge upload URL", "key", key, "error", err)
+		http.Error(w, "cannot sign OSS upload URL", http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, struct {
+		Object           string `json:"object"`
+		UploadURL        string `json:"uploadUrl"`
+		ContentType      string `json:"contentType"`
+		ExpiresInSeconds int64  `json:"expiresInSeconds"`
+	}{
+		Object:           key,
+		UploadURL:        uploadURL,
+		ContentType:      contentType,
+		ExpiresInSeconds: int64(ossUploadURLTTL / time.Second),
+	})
+}
+
+func (s *relay) handleDeploy(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizedDeployToken(r) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "invalid deployment token", http.StatusUnauthorized)
+		return
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mediaType == "application/json" {
+		s.handleOSSObjectDeploy(w, r)
 		return
 	}
 	name := r.Header.Get("X-Artifact-Name")
@@ -147,6 +231,160 @@ func (s *relay) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *relay) handleOSSObjectDeploy(w http.ResponseWriter, r *http.Request) {
+	if s.openObject == nil {
+		http.Error(w, "OSS archive credentials are not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Object   string `json:"object"`
+		Name     string `json:"name"`
+		Format   string `json:"format"`
+		RunID    string `json:"runId"`
+		Commit   string `json:"commit"`
+		Activate *bool  `json:"activate"`
+		SHA256   string `json:"sha256"`
+	}
+	body := http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		http.Error(w, "invalid deployment request", http.StatusBadRequest)
+		return
+	}
+	format, formatOK := parseArtifactFormat(req.Format)
+	if !formatOK || !validArtifactName(format, req.Name) || !runIDPattern.MatchString(req.RunID) || !validDeployOSSObject(format, req.Object) {
+		http.Error(w, "invalid OSS object, artifact metadata, or workflow run ID", http.StatusBadRequest)
+		return
+	}
+	if req.Commit != "" && !commitPattern.MatchString(req.Commit) {
+		http.Error(w, "invalid commit SHA", http.StatusBadRequest)
+		return
+	}
+	var expectedSum []byte
+	if req.SHA256 != "" {
+		var err error
+		expectedSum, err = hex.DecodeString(strings.TrimSpace(req.SHA256))
+		if err != nil || len(expectedSum) != sha256.Size {
+			http.Error(w, "invalid artifact SHA-256", http.StatusBadRequest)
+			return
+		}
+	}
+	activate := true
+	if req.Activate != nil {
+		activate = *req.Activate
+	}
+	if !s.mu.TryLock() {
+		http.Error(w, "another deployment is in progress", http.StatusConflict)
+		return
+	}
+	defer s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), deployTimeout)
+	defer cancel()
+	logger := s.logger.With("run_id", req.RunID, "artifact", req.Name, "format", format, "activate", activate, "source_object", req.Object)
+
+	reader, err := s.openObject(ctx, req.Object)
+	if err != nil {
+		logger.Error("read artifact from OSS", "error", err)
+		http.Error(w, "cannot read artifact from OSS", http.StatusBadGateway)
+		return
+	}
+	staged, stageErr := stageArtifact(reader, req.Name, format, expectedSum, s.maxSize, logger)
+	_ = reader.Close()
+	if stageErr != nil {
+		if strings.HasPrefix(req.Object, uploadStagingPrefix) && s.deleteObject != nil {
+			if err := s.deleteObject(ctx, req.Object); err != nil {
+				logger.Warn("remove invalid staged OSS upload", "error", err)
+			}
+		}
+		http.Error(w, stageErr.Error(), stageErr.status)
+		return
+	}
+	defer staged.remove(logger)
+
+	id := strings.ToLower(rand.Text())
+	archiveName := fmt.Sprintf("photolib-backend-%s-%s-%s.jar", req.RunID, id, staged.sha256)
+	if format == artifactFormatNative {
+		archiveName = fmt.Sprintf("photolib-native-%s-%s-%s.tar.gz", req.RunID, id, staged.sha256)
+	}
+	archiveKey := archivePrefix + archiveName
+	record := deployment{
+		ID: id, Kind: "deploy", Format: format, Status: "running", Run: req.RunID, Commit: strings.ToLower(req.Commit),
+		Name: archiveName, OriginalName: staged.name, Object: archiveKey,
+		SHA256: staged.sha256, Size: staged.size, Started: time.Now().UTC(),
+	}
+	logger = logger.With("deployment_id", id, "sha256", staged.sha256, "object", archiveKey)
+	if err := s.saveRecord(record); err != nil {
+		logger.Error("create deployment record", "error", err)
+		http.Error(w, "cannot save deployment record", http.StatusInternalServerError)
+		return
+	}
+	if req.Object != archiveKey {
+		var archiveErr error
+		if s.copyArchive != nil {
+			archiveErr = s.copyArchive(ctx, req.Object, archiveKey, staged.sha256)
+		} else if s.archive != nil {
+			if _, err := staged.file.Seek(0, io.SeekStart); err != nil {
+				archiveErr = err
+			} else {
+				archiveErr = s.archive(ctx, archiveKey, staged.sha256, staged.file)
+			}
+		} else {
+			archiveErr = errors.New("OSS archive handler is not configured")
+		}
+		if archiveErr != nil {
+			logger.Error("archive uploaded OSS artifact", "error", archiveErr)
+			if err := s.finishRecord(record, "failed", "OSS 归档未获确认"); err != nil {
+				logger.Error("save archive failure", "error", err)
+			}
+			http.Error(w, "cannot archive artifact in OSS", http.StatusBadGateway)
+			return
+		}
+		if strings.HasPrefix(req.Object, uploadStagingPrefix) && s.deleteObject != nil {
+			if err := s.deleteObject(ctx, req.Object); err != nil {
+				logger.Warn("remove temporary OSS upload object", "error", err)
+			}
+		}
+	}
+	record.Archived = true
+	if !activate {
+		if err := s.finishRecord(record, "archived", ""); err != nil {
+			logger.Error("save archived status", "error", err)
+			http.Error(w, "cannot save archive status", http.StatusInternalServerError)
+			return
+		}
+		logger.Info("OSS artifact verified, hashed, and archived without activation")
+		writeJSON(w, map[string]any{
+			"id":     record.ID,
+			"status": "archived",
+			"format": record.Format,
+			"object": record.Object,
+			"sha256": record.SHA256,
+			"size":   record.Size,
+		})
+		return
+	}
+	if err := s.saveRecord(record); err != nil {
+		logger.Error("record OSS archive", "error", err)
+		http.Error(w, "cannot save archive status", http.StatusInternalServerError)
+		return
+	}
+	var localFile *os.File
+	if s.localDeploy {
+		localFile = staged.file
+	}
+	if !s.applyWithFile(w, ctx, record, localFile) {
+		return
+	}
+	writeJSON(w, map[string]any{
+		"id":     record.ID,
+		"status": "succeeded",
+		"format": record.Format,
+		"object": record.Object,
+		"sha256": record.SHA256,
+		"size":   record.Size,
+	})
+}
+
 type stagingError struct {
 	message string
 	status  int
@@ -187,7 +425,7 @@ func stageArtifact(source io.Reader, name, format string, expectedSum []byte, ma
 		return artifact{}, &stagingError{"incomplete artifact transfer", http.StatusBadRequest}
 	}
 	actualSum := hash.Sum(nil)
-	if subtle.ConstantTimeCompare(actualSum, expectedSum) != 1 {
+	if len(expectedSum) > 0 && subtle.ConstantTimeCompare(actualSum, expectedSum) != 1 {
 		return artifact{}, &stagingError{"artifact SHA-256 mismatch", http.StatusUnprocessableEntity}
 	}
 	if format == artifactFormatNative {
@@ -241,7 +479,7 @@ func (s *relay) publish(w http.ResponseWriter, ctx context.Context, staged artif
 		http.Error(w, "cannot stage artifact on relay", http.StatusInternalServerError)
 		return false
 	}
-	if err := s.history.save(record); err != nil {
+	if err := s.saveRecord(record); err != nil {
 		logger.Error("create deployment record", "error", err)
 		http.Error(w, "cannot save deployment record", http.StatusInternalServerError)
 		return false
@@ -257,7 +495,7 @@ func (s *relay) publish(w http.ResponseWriter, ctx context.Context, staged artif
 	}
 	if err := s.archive(ctx, record.Object, staged.sha256, staged.file); err != nil {
 		logger.Error("archive artifact in OSS", "error", err)
-		if err := s.history.finish(record, "failed", "OSS 归档未获确认"); err != nil {
+		if err := s.finishRecord(record, "failed", "OSS 归档未获确认"); err != nil {
 			logger.Error("save archive failure", "error", err)
 		}
 		http.Error(w, "cannot archive artifact in OSS", http.StatusBadGateway)
@@ -265,7 +503,7 @@ func (s *relay) publish(w http.ResponseWriter, ctx context.Context, staged artif
 	}
 	record.Archived = true
 	if !activate {
-		if err := s.history.finish(record, "archived", ""); err != nil {
+		if err := s.finishRecord(record, "archived", ""); err != nil {
 			logger.Error("save archived status", "error", err)
 			http.Error(w, "cannot save archive status", http.StatusInternalServerError)
 			return false
@@ -273,12 +511,16 @@ func (s *relay) publish(w http.ResponseWriter, ctx context.Context, staged artif
 		logger.Info("artifact archived in OSS without activation")
 		return true
 	}
-	if err := s.history.save(record); err != nil {
+	if err := s.saveRecord(record); err != nil {
 		logger.Error("record OSS archive", "error", err)
 		http.Error(w, "cannot save archive status", http.StatusInternalServerError)
 		return false
 	}
-	return s.apply(w, ctx, record)
+	var localFile *os.File
+	if s.localDeploy {
+		localFile = staged.file
+	}
+	return s.applyWithFile(w, ctx, record, localFile)
 }
 
 func (s *relay) activate(ctx context.Context, jar artifact, stageID string, logger *slog.Logger) error {
@@ -286,12 +528,16 @@ func (s *relay) activate(ctx context.Context, jar artifact, stageID string, logg
 }
 
 func (s *relay) activateWithOptions(ctx context.Context, jar artifact, stageID, restoreDBFrom string, logger *slog.Logger) error {
-	if s.downloadURL == nil {
-		return errors.New("OSS archive credentials are not configured")
-	}
-	downloadURL, err := s.downloadURL(ctx, jar.key)
-	if err != nil {
-		return errors.New("cannot sign OSS download")
+	var downloadURL string
+	if jar.file == nil {
+		if s.downloadURL == nil {
+			return errors.New("OSS archive credentials are not configured")
+		}
+		var err error
+		downloadURL, err = s.downloadURL(ctx, jar.key)
+		if err != nil {
+			return errors.New("cannot sign OSS download")
+		}
 	}
 	var opts dbSyncOptions
 	if s.uploadURL != nil {

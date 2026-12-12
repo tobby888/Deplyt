@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -13,14 +14,61 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+const (
+	deployModeLocal = "local"
+	deployModeSSH   = "ssh"
+)
+
 type config struct {
 	listenAddr string
 	token      string
-	production productionServer
+	deployMode string
+	production productionDeployer
 	archive    jarArchive
 	manualOSS  *ossArtifact
 	adminID    int64
 	values     map[string]string
+}
+
+func parseDeployMode(values map[string]string) (string, error) {
+	switch mode := strings.ToLower(strings.TrimSpace(values["PRODUCTION_DEPLOY_MODE"])); mode {
+	case "":
+		if strings.TrimSpace(values["PRODUCTION_SSH_HOST"]) != "" {
+			return deployModeSSH, nil
+		}
+		return deployModeLocal, nil
+	case deployModeLocal, deployModeSSH:
+		return mode, nil
+	default:
+		return "", errors.New("PRODUCTION_DEPLOY_MODE must be local or ssh")
+	}
+}
+
+func isLocalDeployConfig(values map[string]string) bool {
+	mode, err := parseDeployMode(values)
+	return err == nil && mode == deployModeLocal
+}
+
+func parseBoolConfig(raw, name string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "false", "0", "no":
+		return false, nil
+	case "true", "1", "yes":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
+}
+
+func parseProductionDir(raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return productionDir, nil
+	}
+	if strings.ContainsAny(dir, "'\"\\\r\n\x00") || !filepath.IsAbs(dir) {
+		return "", errors.New("PRODUCTION_DEPLOY_DIR must be a safe absolute path")
+	}
+	return filepath.Clean(dir), nil
 }
 
 func loadConfig(path string) (config, error) {
@@ -29,29 +77,59 @@ func loadConfig(path string) (config, error) {
 		// A dotenv parse error can contain the original line, including secrets.
 		return config{}, fmt.Errorf("cannot read or parse %s", path)
 	}
-	for _, key := range []string{"DEPLOY_TOKEN", "PRODUCTION_SSH_HOST", "PRODUCTION_SSH_PASSWORD", "PRODUCTION_SSH_HOST_KEY"} {
-		if values[key] == "" {
-			return config{}, fmt.Errorf("%s is required in %s", key, path)
-		}
+	if values["DEPLOY_TOKEN"] == "" {
+		return config{}, fmt.Errorf("DEPLOY_TOKEN is required in %s", path)
 	}
 	token := values["DEPLOY_TOKEN"]
 	if len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
 		return config{}, errors.New("DEPLOY_TOKEN must have at least 32 characters and no whitespace")
 	}
-	port := values["PRODUCTION_SSH_PORT"]
-	if port == "" {
-		port = "22"
+	mode, err := parseDeployMode(values)
+	if err != nil {
+		return config{}, err
 	}
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return config{}, errors.New("PRODUCTION_SSH_PORT must be between 1 and 65535")
+	deployDir, err := parseProductionDir(values["PRODUCTION_DEPLOY_DIR"])
+	if err != nil {
+		return config{}, err
 	}
-	hostKey, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(values["PRODUCTION_SSH_HOST_KEY"]))
-	if err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
-		return config{}, errors.New("PRODUCTION_SSH_HOST_KEY must contain one OpenSSH host public key")
-	}
-	user := values["PRODUCTION_SSH_USER"]
-	if user == "" {
-		user = "root"
+	var deployer productionDeployer
+	if mode == deployModeLocal {
+		useSudo, err := parseBoolConfig(values["PRODUCTION_USE_SUDO"], "PRODUCTION_USE_SUDO")
+		if err != nil {
+			return config{}, err
+		}
+		deployer = localProductionServer{
+			dir:     deployDir,
+			useSudo: useSudo,
+		}
+	} else {
+		for _, key := range []string{"PRODUCTION_SSH_HOST", "PRODUCTION_SSH_PASSWORD", "PRODUCTION_SSH_HOST_KEY"} {
+			if values[key] == "" {
+				return config{}, fmt.Errorf("%s is required in %s when PRODUCTION_DEPLOY_MODE=ssh", key, path)
+			}
+		}
+		port := values["PRODUCTION_SSH_PORT"]
+		if port == "" {
+			port = "22"
+		}
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return config{}, errors.New("PRODUCTION_SSH_PORT must be between 1 and 65535")
+		}
+		hostKey, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(values["PRODUCTION_SSH_HOST_KEY"]))
+		if err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+			return config{}, errors.New("PRODUCTION_SSH_HOST_KEY must contain one OpenSSH host public key")
+		}
+		user := values["PRODUCTION_SSH_USER"]
+		if user == "" {
+			user = "root"
+		}
+		deployer = productionServer{
+			address:  net.JoinHostPort(values["PRODUCTION_SSH_HOST"], port),
+			user:     user,
+			password: values["PRODUCTION_SSH_PASSWORD"],
+			hostKey:  hostKey,
+			dir:      deployDir,
+		}
 	}
 	addr := values["DEPLOY_LISTEN_ADDR"]
 	if addr == "" {
@@ -85,12 +163,8 @@ func loadConfig(path string) (config, error) {
 		values:     values,
 		listenAddr: addr,
 		token:      token,
-		production: productionServer{
-			address:  net.JoinHostPort(values["PRODUCTION_SSH_HOST"], port),
-			user:     user,
-			password: values["PRODUCTION_SSH_PASSWORD"],
-			hostKey:  hostKey,
-		},
+		deployMode: mode,
+		production: deployer,
 	}, nil
 }
 

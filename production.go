@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -26,11 +27,70 @@ const (
 //go:embed restart.sh
 var restartScript string
 
+type productionDeployer interface {
+	deploy(ctx context.Context, jar artifact, stageID, downloadURL string, logger *slog.Logger) error
+	deployWithOptions(ctx context.Context, jar artifact, stageID, downloadURL string, opts dbSyncOptions, logger *slog.Logger) error
+	isLocal() bool
+}
+
 type productionServer struct {
 	address  string
 	user     string
 	password string
 	hostKey  ssh.PublicKey
+	dir      string
+}
+
+func (p productionServer) isLocal() bool { return false }
+
+func (p productionServer) deployDir() string {
+	if p.dir != "" {
+		return p.dir
+	}
+	return productionDir
+}
+
+type localProductionServer struct {
+	dir     string
+	useSudo bool
+	runner  func(ctx context.Context, timeout time.Duration, command string, stdin io.Reader) (string, error)
+}
+
+func (p localProductionServer) isLocal() bool { return true }
+
+func (p localProductionServer) deployDir() string {
+	if p.dir != "" {
+		return p.dir
+	}
+	return productionDir
+}
+
+func (p localProductionServer) deploy(ctx context.Context, jar artifact, stageID, downloadURL string, logger *slog.Logger) error {
+	return p.deployWithOptions(ctx, jar, stageID, downloadURL, dbSyncOptions{}, logger)
+}
+
+func (p localProductionServer) deployWithOptions(ctx context.Context, jar artifact, stageID, downloadURL string, opts dbSyncOptions, logger *slog.Logger) error {
+	return deployThroughExecutor(ctx, p.deployDir(), jar, stageID, downloadURL, opts, logger, p.run)
+}
+
+func (p localProductionServer) run(ctx context.Context, timeout time.Duration, command string, stdin io.Reader) (string, error) {
+	if p.runner != nil {
+		return p.runner(ctx, timeout, command, stdin)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var cmd *exec.Cmd
+	if p.useSudo {
+		cmd = exec.CommandContext(ctx, "sudo", "-n", "--", "bash", "-c", command)
+	} else {
+		cmd = exec.CommandContext(ctx, "bash", "-c", command)
+	}
+	cmd.Stdin = stdin
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(output), ctx.Err()
+	}
+	return string(output), err
 }
 
 type dbSyncOptions struct {
@@ -89,7 +149,19 @@ func (p productionServer) deploy(ctx context.Context, jar artifact, stageID, dow
 }
 
 func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, stageID, downloadURL string, opts dbSyncOptions, logger *slog.Logger) error {
-	// The presigned URL is sent over SSH stdin, outside the command, curl arguments, and logs.
+	return deployThroughExecutor(ctx, p.deployDir(), jar, stageID, downloadURL, opts, logger, p.run)
+}
+
+func deployThroughExecutor(
+	ctx context.Context,
+	deployDir string,
+	jar artifact,
+	stageID, downloadURL string,
+	opts dbSyncOptions,
+	logger *slog.Logger,
+	execCmd func(ctx context.Context, timeout time.Duration, command string, stdin io.Reader) (string, error),
+) error {
+	// The presigned URL is sent over stdin, outside the command, curl arguments, and logs.
 	curlConfig := fmt.Sprintf("url = %q\n", downloadURL)
 	script, err := buildRestartScript(opts)
 	if err != nil {
@@ -104,7 +176,7 @@ func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, s
 		// An earlier attempt may still be terminating on the server after a timeout.
 		// Each attempt uses its own path so that it cannot overwrite the next one.
 		runID := fmt.Sprintf("%s-%d", stageID, attempt)
-		stagedPath := fmt.Sprintf("%s/.upload-%s%s", productionDir, runID, stagedExt)
+		stagedPath := fmt.Sprintf("%s/.upload-%s%s", deployDir, runID, stagedExt)
 		command := fmt.Sprintf(`curl -q --silent --fail --proto '=https' --connect-timeout 20 --max-time 660 --config - --output '%s' || { echo 'OSS download failed' >&2; exit 1; }`,
 			stagedPath)
 		var input io.Reader = strings.NewReader(curlConfig)
@@ -116,16 +188,16 @@ func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, s
 		}
 		command = fmt.Sprintf(`set -eu; umask 077; %s; printf '%%s  %%s\n' '%s' '%s' | sha256sum --check --status`,
 			command, jar.sha256, stagedPath)
-		output, err := p.run(ctx, sshTransferTimeout, command, input)
+		output, err := execCmd(ctx, sshTransferTimeout, command, input)
 		if err == nil {
 			logger.Info("production artifact transferred and verified", "attempt", attempt, "format", format)
 			command := fmt.Sprintf("DEPLOY_DIR='%s' ARTIFACT_FORMAT='%s' ARTIFACT_NAME='%s' JAR_NAME='%s' RUN_ID='%s' bash -s",
-				productionDir, format, jar.name, jar.name, runID)
+				deployDir, format, jar.name, jar.name, runID)
 			if opts.restoreFrom != "" {
 				command = fmt.Sprintf("DEPLOY_DIR='%s' ARTIFACT_FORMAT='%s' ARTIFACT_NAME='%s' JAR_NAME='%s' RUN_ID='%s' RESTORE_DB_FROM='%s' bash -s",
-					productionDir, format, jar.name, jar.name, runID, opts.restoreFrom)
+					deployDir, format, jar.name, jar.name, runID, opts.restoreFrom)
 			}
-			output, err := p.run(ctx, sshRestartTimeout, command, strings.NewReader(script))
+			output, err := execCmd(ctx, sshRestartTimeout, command, strings.NewReader(script))
 			if err != nil {
 				return fmt.Errorf("switch artifact and restart photolib: %w; output: %s", err, output)
 			}
@@ -133,7 +205,7 @@ func (p productionServer) deployWithOptions(ctx context.Context, jar artifact, s
 			return nil
 		}
 		logger.Warn("production artifact transfer or verification failed", "attempt", attempt, "format", format, "error", err, "output", output)
-		if _, err := p.run(ctx, sshConnectTimeout, "rm -f -- '"+stagedPath+"'", nil); err != nil {
+		if _, err := execCmd(ctx, sshConnectTimeout, "rm -f -- '"+stagedPath+"'", nil); err != nil {
 			logger.Warn("remove incomplete production artifact", "path", stagedPath, "error", err)
 		}
 		if attempt == sshDownloadAttempts {

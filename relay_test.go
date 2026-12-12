@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -801,5 +803,280 @@ func TestBuildRestartScriptRejectsUnsafeURL(t *testing.T) {
 		if _, err := buildRestartScript(dbSyncOptions{snapshotUploadURL: bad}); err == nil {
 			t.Errorf("expected error for unsafe URL %q", bad)
 		}
+	}
+}
+
+func TestLoadConfigDefaultsToLocalModeWithoutSSH(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	content := strings.Join([]string{
+		"DEPLOY_TOKEN=" + testToken,
+		"OSS_BUCKET=photolib-test",
+		"OSS_REGION=cn-hangzhou",
+		"OSS_PRODUCTION_ENDPOINT=https://oss-cn-hangzhou-internal.aliyuncs.com",
+		"OSS_ACCESS_KEY_ID=test-key",
+		"OSS_ACCESS_KEY_SECRET=test-secret",
+	}, "\n")
+	if err := os.WriteFile(envPath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(envPath)
+	if err != nil {
+		t.Fatalf("expected local mode config without SSH settings to load: %v", err)
+	}
+	if cfg.deployMode != deployModeLocal || !cfg.production.isLocal() || !cfg.archive.useProductionForServer {
+		t.Fatalf("expected local deploy mode and local server OSS client, got mode=%s local=%v useProd=%v",
+			cfg.deployMode, cfg.production.isLocal(), cfg.archive.useProductionForServer)
+	}
+
+	sshEnvPath := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(sshEnvPath, []byte(content+"\nPRODUCTION_DEPLOY_MODE=ssh\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(sshEnvPath); err == nil || !strings.Contains(err.Error(), "PRODUCTION_SSH_HOST") {
+		t.Fatalf("expected missing SSH host error in ssh mode, got %v", err)
+	}
+}
+
+func TestOSSEdgeUploadAndDirectLocalDeployCalculatesSHA256(t *testing.T) {
+	jarBytes := makeTestJAR(t)
+	jarDigest := fmt.Sprintf("%x", sha256.Sum256(jarBytes))
+	nativeBytes := makeTestNativeBundle(t, nil, nil)
+	nativeDigest := fmt.Sprintf("%x", sha256.Sum256(nativeBytes))
+	commit := strings.Repeat("b", 40)
+
+	var ossMu sync.Mutex
+	ossObjects := make(map[string][]byte)
+	var mirroredKeys []string
+	var deletedKeys []string
+	var localCommands []string
+
+	localExec := localProductionServer{
+		dir: "/opt/Photolib",
+		runner: func(_ context.Context, _ time.Duration, command string, stdin io.Reader) (string, error) {
+			localCommands = append(localCommands, command)
+			body, err := io.ReadAll(stdin)
+			if err != nil {
+				return "", err
+			}
+			if len(localCommands) == 1 {
+				// First command: stream staged local file directly (no curl second download) and verify calculated SHA-256.
+				if !strings.Contains(command, "cat > '/opt/Photolib/.upload-") ||
+					strings.Contains(command, "curl") ||
+					!strings.Contains(command, jarDigest) ||
+					!bytes.Equal(body, jarBytes) {
+					return "", fmt.Errorf("unexpected local transfer command or body: %q (len=%d)", command, len(body))
+				}
+			} else {
+				// Second command: run restart.sh directly with DB snapshot upload URL injected.
+				if !strings.Contains(command, "DEPLOY_DIR='/opt/Photolib'") ||
+					!strings.Contains(command, "ARTIFACT_FORMAT='jar'") ||
+					!strings.Contains(string(body), "DB_SNAPSHOT_UPLOAD_URL='https://oss-internal.example/") {
+					return "", fmt.Errorf("unexpected local restart command: %q", command)
+				}
+			}
+			return "ok", nil
+		},
+	}
+
+	dir := t.TempDir()
+	handler := &relay{
+		token:       testToken,
+		maxSize:     maxJARSize,
+		logger:      slog.New(slog.DiscardHandler),
+		history:     history(dir),
+		localDeploy: localExec.isLocal(),
+		deploy:      localExec.deploy,
+		deployWithDBSync: localExec.deployWithOptions,
+		presignUploadURL: func(_ context.Context, key, contentType string) (string, error) {
+			return "https://photolib-test.oss-accelerate.aliyuncs.com/" + key + "?ct=" + contentType + "&x-oss-signature=sig", nil
+		},
+		openObject: func(_ context.Context, key string) (io.ReadCloser, error) {
+			ossMu.Lock()
+			defer ossMu.Unlock()
+			data, ok := ossObjects[key]
+			if !ok {
+				return nil, os.ErrNotExist
+			}
+			return io.NopCloser(bytes.NewReader(data)), nil
+		},
+		copyArchive: func(_ context.Context, src, dst, sum string) error {
+			ossMu.Lock()
+			defer ossMu.Unlock()
+			data, ok := ossObjects[src]
+			if !ok {
+				return os.ErrNotExist
+			}
+			if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != sum {
+				return fmt.Errorf("copyArchive sha256 mismatch: %s != %s", got, sum)
+			}
+			ossObjects[dst] = append([]byte(nil), data...)
+			return nil
+		},
+		deleteObject: func(_ context.Context, key string) error {
+			ossMu.Lock()
+			defer ossMu.Unlock()
+			delete(ossObjects, key)
+			deletedKeys = append(deletedKeys, key)
+			return nil
+		},
+		uploadURL: func(_ context.Context, key string) (string, error) {
+			return "https://oss-internal.example/" + key + "?sig=1", nil
+		},
+		putState: func(_ context.Context, key string, data []byte) error {
+			ossMu.Lock()
+			defer ossMu.Unlock()
+			ossObjects[key] = append([]byte(nil), data...)
+			mirroredKeys = append(mirroredKeys, key)
+			return nil
+		},
+	}
+
+	// Step 1: GitHub Action requests edge upload URL for JAR.
+	reqURL := httptest.NewRequest(http.MethodPost, "/v1/deploy/photolib/upload-url",
+		strings.NewReader(`{"name":"`+testJARName+`","format":"jar","runId":"88801"}`))
+	reqURL.Header.Set("Authorization", "Bearer "+testToken)
+	reqURL.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.handleUploadURL(w, reqURL)
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload-url failed: %d %s", w.Code, w.Body.String())
+	}
+	var uploadResp struct {
+		Object      string `json:"object"`
+		UploadURL   string `json:"uploadUrl"`
+		ContentType string `json:"contentType"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &uploadResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(uploadResp.Object, uploadStagingPrefix+"88801-") ||
+		!strings.HasSuffix(uploadResp.Object, ".jar") ||
+		!strings.Contains(uploadResp.UploadURL, ".oss-accelerate.aliyuncs.com/") ||
+		uploadResp.ContentType != "application/java-archive" {
+		t.Fatalf("unexpected upload-url response: %+v", uploadResp)
+	}
+
+	// Step 2: Simulate GitHub Action uploading JAR directly to OSS edge endpoint.
+	ossMu.Lock()
+	ossObjects[uploadResp.Object] = jarBytes
+	ossMu.Unlock()
+
+	// Step 3: GitHub Action notifies Deplyt WITHOUT sending sha256; Deplyt computes SHA-256 from OSS and deploys locally.
+	deployBody := fmt.Sprintf(`{"object":%q,"name":%q,"format":"jar","runId":"88801","commit":%q,"activate":true}`,
+		uploadResp.Object, testJARName, commit)
+	reqDeploy := httptest.NewRequest(http.MethodPost, "/v1/deploy/photolib", strings.NewReader(deployBody))
+	reqDeploy.Header.Set("Authorization", "Bearer "+testToken)
+	reqDeploy.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.handleDeploy(w, reqDeploy)
+	if w.Code != http.StatusOK {
+		t.Fatalf("OSS object deploy failed: %d %s", w.Code, w.Body.String())
+	}
+	var deployResp struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Object string `json:"object"`
+		SHA256 string `json:"sha256"`
+		Size   int64  `json:"size"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &deployResp); err != nil {
+		t.Fatal(err)
+	}
+	if deployResp.Status != "succeeded" || deployResp.SHA256 != jarDigest || deployResp.Size != int64(len(jarBytes)) ||
+		!strings.HasPrefix(deployResp.Object, archivePrefix+"photolib-backend-88801-"+deployResp.ID+"-"+jarDigest+".jar") {
+		t.Fatalf("unexpected JAR deploy response: %+v", deployResp)
+	}
+	if len(localCommands) != 2 {
+		t.Fatalf("expected 2 local commands (stage + restart), got %d", len(localCommands))
+	}
+
+	// Step 4: Native archive-only via OSS edge upload (activate=false).
+	nativeStagingKey := uploadStagingPrefix + "88801-native01.tar.gz"
+	ossMu.Lock()
+	ossObjects[nativeStagingKey] = nativeBytes
+	ossMu.Unlock()
+	nativeBody := fmt.Sprintf(`{"object":%q,"name":%q,"format":"native","runId":"88801","commit":%q,"activate":false}`,
+		nativeStagingKey, testNativeName, commit)
+	reqNative := httptest.NewRequest(http.MethodPost, "/v1/deploy/photolib", strings.NewReader(nativeBody))
+	reqNative.Header.Set("Authorization", "Bearer "+testToken)
+	reqNative.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.handleDeploy(w, reqNative)
+	if w.Code != http.StatusOK {
+		t.Fatalf("native archive deploy failed: %d %s", w.Code, w.Body.String())
+	}
+	var nativeResp struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Object string `json:"object"`
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &nativeResp); err != nil {
+		t.Fatal(err)
+	}
+	if nativeResp.Status != "archived" || nativeResp.SHA256 != nativeDigest {
+		t.Fatalf("unexpected native archive response: %+v", nativeResp)
+	}
+	if len(localCommands) != 2 {
+		t.Fatalf("archive-only native deployment should not invoke local commands, got %d", len(localCommands))
+	}
+
+	// Verify staging objects were cleaned up and state JSONs were mirrored to OSS.
+	if len(deletedKeys) != 2 {
+		t.Fatalf("expected both staging objects deleted, got %v", deletedKeys)
+	}
+	if _, ok := ossObjects[stateDeploymentKey(deployResp.ID)]; !ok {
+		t.Fatalf("expected JAR deployment record mirrored to OSS state, mirrored=%v", mirroredKeys)
+	}
+	if _, ok := ossObjects[stateDeploymentKey(nativeResp.ID)]; !ok {
+		t.Fatalf("expected native deployment record mirrored to OSS state, mirrored=%v", mirroredKeys)
+	}
+	records, err := history(dir).list()
+	if err != nil || len(records) != 2 {
+		t.Fatalf("expected 2 persisted local records, got %d (%v)", len(records), err)
+	}
+}
+
+func TestOSSObjectDeployRejectsInvalidOrOutOfScopeObjects(t *testing.T) {
+	var deleted string
+	handler := &relay{
+		token:   testToken,
+		maxSize: maxJARSize,
+		logger:  slog.New(slog.DiscardHandler),
+		history: history(t.TempDir()),
+		openObject: func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("not-a-valid-jar")), nil
+		},
+		deleteObject: func(_ context.Context, key string) error {
+			deleted = key
+			return nil
+		},
+	}
+
+	cases := []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{"outside prefix", `{"object":"photos/2026/a.jar","name":"` + testJARName + `","format":"jar","runId":"1"}`, http.StatusBadRequest},
+		{"db snapshot key", `{"object":"` + dbSnapshotPrefix + `abc.sql.gz","name":"` + testJARName + `","format":"jar","runId":"1"}`, http.StatusBadRequest},
+		{"path traversal", `{"object":"` + uploadStagingPrefix + `../secret.jar","name":"` + testJARName + `","format":"jar","runId":"1"}`, http.StatusBadRequest},
+		{"wrong extension", `{"object":"` + uploadStagingPrefix + `1-a.tar.gz","name":"` + testJARName + `","format":"jar","runId":"1"}`, http.StatusBadRequest},
+		{"invalid jar content", `{"object":"` + uploadStagingPrefix + `1-bad.jar","name":"` + testJARName + `","format":"jar","runId":"1"}`, http.StatusUnprocessableEntity},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/deploy/photolib", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler.handleDeploy(w, req)
+			if w.Code != tc.status {
+				t.Fatalf("got %d, want %d: %s", w.Code, tc.status, w.Body.String())
+			}
+		})
+	}
+	if deleted != uploadStagingPrefix+"1-bad.jar" {
+		t.Fatalf("expected invalid staged upload to be cleaned up, got %q", deleted)
 	}
 }

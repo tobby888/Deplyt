@@ -115,6 +115,16 @@ func writeStateJSON(path string, value any) error {
 	return dir.Sync()
 }
 
+func validateDeployment(id string, record deployment) error {
+	format, formatOK := parseArtifactFormat(record.Format)
+	directTransfer := (record.Kind == "oss" || record.Kind == "deploy") && !record.Archived && record.Object == ""
+	if record.ID != id || !formatOK || !validArtifactName(format, record.Name) ||
+		!sha256Pattern.MatchString(record.SHA256) || (!directTransfer && record.Object != archivePrefix+record.Name) {
+		return fmt.Errorf("invalid deployment record %s", id)
+	}
+	return nil
+}
+
 func (h history) load(id string) (deployment, error) {
 	if !recordIDPattern.MatchString(id) {
 		return deployment{}, os.ErrNotExist
@@ -127,13 +137,26 @@ func (h history) load(id string) (deployment, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return deployment{}, err
 	}
-	format, formatOK := parseArtifactFormat(record.Format)
-	directTransfer := (record.Kind == "oss" || record.Kind == "deploy") && !record.Archived && record.Object == ""
-	if record.ID != id || !formatOK || !validArtifactName(format, record.Name) ||
-		!sha256Pattern.MatchString(record.SHA256) || (!directTransfer && record.Object != archivePrefix+record.Name) {
-		return deployment{}, fmt.Errorf("invalid deployment record %s", id)
+	if err := validateDeployment(id, record); err != nil {
+		return deployment{}, err
 	}
 	return record, nil
+}
+
+func (h history) ids() (map[string]bool, error) {
+	files, err := os.ReadDir(string(h))
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[string]bool, len(files))
+	for _, file := range files {
+		id, ok := strings.CutSuffix(file.Name(), ".json")
+		if file.IsDir() || !ok || !recordIDPattern.MatchString(id) {
+			continue
+		}
+		existing[id] = true
+	}
+	return existing, nil
 }
 
 func (h history) list() ([]deployment, error) {
@@ -161,6 +184,38 @@ func (h history) finish(record deployment, status, message string) error {
 	now := time.Now().UTC()
 	record.Status, record.Message, record.Finished = status, message, &now
 	return h.save(record)
+}
+
+func (s *relay) saveRecord(record deployment) error {
+	if err := s.history.save(record); err != nil {
+		return err
+	}
+	s.mirrorRecord(record)
+	return nil
+}
+
+func (s *relay) finishRecord(record deployment, status, message string) error {
+	now := time.Now().UTC()
+	record.Status, record.Message, record.Finished = status, message, &now
+	return s.saveRecord(record)
+}
+
+func (s *relay) mirrorRecord(record deployment) {
+	if s.putState == nil {
+		return
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("encode deployment state for OSS mirror", "deployment_id", record.ID, "error", err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ossStateWriteTimeout)
+	defer cancel()
+	if err := s.putState(ctx, stateDeploymentKey(record.ID), data); err != nil && s.logger != nil {
+		s.logger.Warn("mirror deployment record to OSS", "deployment_id", record.ID, "error", err)
+	}
 }
 
 func (s *relay) handleHistory(w http.ResponseWriter, _ *http.Request, _ administrator) {
@@ -230,7 +285,7 @@ func (s *relay) handleActivateRecord(w http.ResponseWriter, r *http.Request, adm
 	record.Message = ""
 	record.Operator, record.Target, record.RestoreDatabase = admin, target.ID, options.RestoreDatabase
 	record.Started, record.Finished = time.Now().UTC(), nil
-	if err := s.history.save(record); err != nil {
+	if err := s.saveRecord(record); err != nil {
 		s.logger.Error("create activation record", "kind", kind, "error", err)
 		http.Error(w, "无法保存部署记录", http.StatusInternalServerError)
 		return
@@ -244,13 +299,17 @@ func (s *relay) handleActivateRecord(w http.ResponseWriter, r *http.Request, adm
 }
 
 func (s *relay) apply(w http.ResponseWriter, ctx context.Context, record deployment) bool {
+	return s.applyWithFile(w, ctx, record, nil)
+}
+
+func (s *relay) applyWithFile(w http.ResponseWriter, ctx context.Context, record deployment, localFile *os.File) bool {
 	format := record.effectiveFormat()
 	logger := s.logger.With("deployment_id", record.ID, "run_id", record.Run, "object", record.Object, "format", format, "restore_db", record.RestoreDatabase)
 	restoreFrom := ""
 	if record.RestoreDatabase {
 		restoreFrom = record.Target
 	}
-	err := s.activateWithOptions(ctx, artifact{name: record.Name, format: format, key: record.Object, sha256: record.SHA256}, record.ID, restoreFrom, logger)
+	err := s.activateWithOptions(ctx, artifact{name: record.Name, format: format, key: record.Object, sha256: record.SHA256, file: localFile}, record.ID, restoreFrom, logger)
 	return s.finishDeployment(w, record, err, logger)
 }
 
@@ -260,7 +319,7 @@ func (s *relay) finishDeployment(w http.ResponseWriter, record deployment, err e
 		logger.Error("production deployment failed", "error", err)
 		status, message = "failed", "生产切换未获确认，请查看 Deplyt 日志"
 	}
-	if err := s.history.finish(record, status, message); err != nil {
+	if err := s.finishRecord(record, status, message); err != nil {
 		logger.Error("save deployment result", "error", err)
 		http.Error(w, "无法保存部署结果，请查看 Deplyt 日志", http.StatusInternalServerError)
 		return false

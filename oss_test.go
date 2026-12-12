@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -187,5 +188,131 @@ func TestBearerOSSDeploymentStreamsVerifiedJARToProduction(t *testing.T) {
 	if w.Code != http.StatusNoContent || err != nil || len(records) != 1 || records[0].Status != "succeeded" ||
 		records[0].Kind != "oss" || records[0].Archived || records[0].Operator != user.administrator {
 		t.Fatalf("unexpected manual deployment result: %d %v %v", w.Code, records, err)
+	}
+}
+
+func TestOSSEdgeUploadURLAndLocalServerClient(t *testing.T) {
+	archive, err := newArchive(map[string]string{
+		"OSS_BUCKET":              "photolib-test",
+		"OSS_REGION":              "cn-hangzhou",
+		"OSS_PRODUCTION_ENDPOINT": "https://oss-cn-hangzhou-internal.aliyuncs.com",
+		"OSS_ACCESS_KEY_ID":       "test-key",
+		"OSS_ACCESS_KEY_SECRET":   "test-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !archive.useProductionForServer {
+		t.Fatal("expected local mode without PRODUCTION_SSH_HOST to use productionClient for server OSS calls")
+	}
+
+	key := uploadStagingPrefix + "98765-abc.jar"
+	edgeURL, err := archive.presignArtifactUploadURL(t.Context(), key, "application/java-archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(edgeURL, "https://photolib-test.oss-accelerate.aliyuncs.com/"+key+"?") ||
+		!strings.Contains(edgeURL, "x-oss-signature=") {
+		t.Fatalf("expected OSS edge accelerate upload URL, got %q", edgeURL)
+	}
+
+	// Verify serverClient uses internal endpoint for ListObjectsV2 (with pagination), GetObject, CopyObject, PutJSON, and DeleteObject.
+	var listCalls, copyCalls, putCalls, deleteCalls int
+	archive.productionClient = oss.NewClient(oss.LoadDefaultConfig().
+		WithRegion("cn-hangzhou").
+		WithEndpoint("https://oss-cn-hangzhou-internal.aliyuncs.com").
+		WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-key", "test-secret")).
+		WithHttpClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "photolib-test.oss-cn-hangzhou-internal.aliyuncs.com" {
+				t.Errorf("expected internal OSS endpoint host, got %s", r.URL.Host)
+			}
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+				listCalls++
+				var xmlBody string
+				if listCalls == 1 {
+					xmlBody = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>photolib-test</Name>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>page-2</NextContinuationToken>
+  <Contents>
+    <Key>deplyt/photolib/a.jar</Key>
+    <LastModified>2026-12-12T10:00:00.000Z</LastModified>
+    <Size>123</Size>
+  </Contents>
+</ListBucketResult>`
+				} else {
+					if r.URL.Query().Get("continuation-token") != "page-2" {
+						t.Errorf("missing continuation-token on page 2: %s", r.URL.RawQuery)
+					}
+					xmlBody = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>photolib-test</Name>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>deplyt/photolib/b.jar</Key>
+    <LastModified>2026-12-12T11:00:00.000Z</LastModified>
+    <Size>456</Size>
+  </Contents>
+</ListBucketResult>`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Body:       io.NopCloser(strings.NewReader(xmlBody)),
+				}, nil
+			case r.Method == http.MethodGet && r.URL.Path == "/"+stateAccessKey:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"issuer":"https://photolib.example.com","users":{}}`)),
+				}, nil
+			case r.Method == http.MethodPut && r.Header.Get("x-oss-copy-source") != "":
+				copyCalls++
+				if r.Header.Get("x-oss-forbid-overwrite") != "true" ||
+					r.Header.Get("x-oss-object-acl") != "private" ||
+					r.Header.Get("x-oss-metadata-directive") != "REPLACE" {
+					t.Errorf("unexpected copy headers: %+v", r.Header)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Body:       io.NopCloser(strings.NewReader(`<CopyObjectResult><ETag>"abc"</ETag></CopyObjectResult>`)),
+				}, nil
+			case r.Method == http.MethodPut && r.URL.Path == "/"+stateAccessKey:
+				putCalls++
+				if r.Header.Get("x-oss-object-acl") != "private" || r.Header.Get("x-oss-forbid-overwrite") != "" {
+					t.Errorf("unexpected putJSON headers: %+v", r.Header)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			case r.Method == http.MethodDelete && r.URL.Path == "/"+key:
+				deleteCalls++
+				return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody}, nil
+			default:
+				t.Errorf("unexpected OSS request: %s %s", r.Method, r.URL.String())
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: http.NoBody}, nil
+			}
+		})}))
+
+	objects, err := archive.listObjects(t.Context(), archivePrefix)
+	if err != nil || len(objects) != 2 || listCalls != 2 {
+		t.Fatalf("listObjects failed: len=%d calls=%d err=%v", len(objects), listCalls, err)
+	}
+	if objects[0].Key != "deplyt/photolib/a.jar" || objects[1].Size != 456 {
+		t.Fatalf("unexpected listed objects: %+v", objects)
+	}
+	raw, err := archive.getObject(t.Context(), stateAccessKey, 4096)
+	if err != nil || !strings.Contains(string(raw), "photolib.example.com") {
+		t.Fatalf("getObject failed: %q %v", string(raw), err)
+	}
+	if err := archive.copyArchive(t.Context(), key, archivePrefix+testJARName, strings.Repeat("a", 64)); err != nil || copyCalls != 1 {
+		t.Fatalf("copyArchive failed: calls=%d err=%v", copyCalls, err)
+	}
+	if err := archive.putJSON(t.Context(), stateAccessKey, []byte(`{}`)); err != nil || putCalls != 1 {
+		t.Fatalf("putJSON failed: calls=%d err=%v", putCalls, err)
+	}
+	if err := archive.deleteObject(t.Context(), key); err != nil || deleteCalls != 1 {
+		t.Fatalf("deleteObject failed: calls=%d err=%v", deleteCalls, err)
 	}
 }

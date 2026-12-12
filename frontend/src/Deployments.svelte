@@ -8,6 +8,7 @@
   let error = $state('')
   let feedback = $state('')
   let busy = $state(false)
+  let syncing = $state(false)
   let workflowURL = $state('')
   let target = $state(null)
   let actionMode = $state('rollback')
@@ -54,6 +55,30 @@
   }
 
   onMount(() => { void reload() })
+
+  async function syncFromOSS() {
+    if (syncing || busy) return
+    syncing = true
+    workflowURL = ''
+    feedback = '正在从 OSS 同步部署记录与归档状态…'
+    try {
+      const result = await api('/api/deployments/sync', { method: 'POST' })
+      const summary = []
+      if (result.restoredRecords > 0) summary.push(`恢复 ${result.restoredRecords} 条完整记录`)
+      if (result.reconstructedRecords > 0) summary.push(`从归档重建 ${result.reconstructedRecords} 条记录`)
+      if (result.restoredAccessUsers > 0) summary.push(`恢复 ${result.restoredAccessUsers} 个授权账号`)
+      if (result.backedUpRecords > 0) summary.push(`备份 ${result.backedUpRecords} 条本地记录到 OSS`)
+      feedback = summary.length
+        ? `OSS 同步完成：${summary.join('，')}。`
+        : 'OSS 同步完成，本地部署记录已是最新。'
+      await reload()
+    } catch (err) {
+      if (err.status === 401) onExpired()
+      feedback = err.message
+    } finally {
+      syncing = false
+    }
+  }
 
   async function deploy(source) {
     if (busy) return
@@ -189,7 +214,14 @@
 <section class="panel">
   <div class="panel-heading">
     <div><h2>发布历史</h2><p class="muted">时间均为北京时间</p></div>
-    <button class="button" disabled={loading} onclick={reload}>刷新</button>
+    <div class="login-actions">
+      {#if user.admin && user.archive}
+        <button class="button" disabled={busy || syncing} onclick={syncFromOSS}>
+          {syncing ? '正在同步…' : '从 OSS 同步'}
+        </button>
+      {/if}
+      <button class="button" disabled={loading || syncing} onclick={reload}>刷新</button>
+    </div>
   </div>
   {#if loading && !records.length}
     <p class="empty" role="status">正在读取部署记录…</p>

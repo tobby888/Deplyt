@@ -57,20 +57,53 @@ func run(logger *slog.Logger) error {
 	relay := &relay{
 		history:          store,
 		token:            cfg.token,
+		localDeploy:      cfg.production.isLocal(),
 		deploy:           cfg.production.deploy,
 		deployWithDBSync: cfg.production.deployWithOptions,
 		logger:           logger,
 		maxSize:          maxJARSize,
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var ossSync *ossStateSyncer
 	if cfg.archive.uploadClient != nil {
 		relay.archive = cfg.archive.upload
 		relay.downloadURL = cfg.archive.downloadURL
 		relay.uploadURL = cfg.archive.uploadURL
+		relay.presignUploadURL = cfg.archive.presignArtifactUploadURL
+		relay.openObject = cfg.archive.openObject
+		relay.copyArchive = cfg.archive.copyArchive
+		relay.deleteObject = cfg.archive.deleteObject
+		relay.putState = cfg.archive.putJSON
+		auth.access.setMirror(func(ctx context.Context, data []byte) error {
+			return cfg.archive.putJSON(ctx, stateAccessKey, data)
+		}, logger)
+		ossSync = &ossStateSyncer{
+			store:   cfg.archive,
+			history: store,
+			access:  auth.access,
+			logger:  logger,
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, ossSyncTimeout)
+		report, err := ossSync.sync(syncCtx)
+		cancel()
+		if err != nil {
+			logger.Warn("startup OSS state sync failed", "error", err)
+		} else {
+			logger.Info("startup OSS state sync completed",
+				"scanned", report.ScannedObjects,
+				"restored_records", report.RestoredRecords,
+				"reconstructed_records", report.ReconstructedRecords,
+				"restored_access_users", report.RestoredAccessUsers,
+				"backed_up_records", report.BackedUpRecords,
+				"backed_up_access", report.BackedUpAccess)
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /v1/deploy/photolib/upload-url", relay.handleUploadURL)
 	mux.HandleFunc("POST /v1/deploy/photolib", relay.handleDeploy)
 	console := http.NewServeMux()
 	github := openGitHubSync(newGitHub(cfg.values["GITHUB_TOKEN"]), string(store), logger)
@@ -117,6 +150,7 @@ func run(logger *slog.Logger) error {
 	console.HandleFunc("GET /api/deployments", auth.protect(grantedAccess, func(w http.ResponseWriter, r *http.Request, user consoleIdentity) {
 		relay.handleHistory(w, r, user.administrator)
 	}))
+	console.HandleFunc("POST /api/deployments/sync", auth.requireAdmin(ossSync.handleSync))
 	console.HandleFunc("POST /api/deployments/workflow", auth.protect(grantedAccess, dispatch.handle(logger)))
 	console.HandleFunc("POST /api/deployments/oss", auth.protect(grantedAccess, relay.handleOSS(cfg.manualOSS, outboundClient(uploadTimeout))))
 	console.HandleFunc("POST /api/deployments/{id}/rollback", auth.requireAdmin(relay.handleRollback))
@@ -139,7 +173,6 @@ func run(logger *slog.Logger) error {
 		MaxHeaderBytes:    16 << 10,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	syncDone := make(chan struct{})
 	go func() {
 		defer close(syncDone)
@@ -151,7 +184,7 @@ func run(logger *slog.Logger) error {
 	}()
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Info("relay listening", "address", cfg.listenAddr)
+		logger.Info("relay listening", "address", cfg.listenAddr, "deploy_mode", cfg.deployMode)
 		serverErr <- server.ListenAndServe()
 	}()
 	select {

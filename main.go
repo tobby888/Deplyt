@@ -147,9 +147,12 @@ func run(logger *slog.Logger) error {
 		writeJSON(w, list)
 	}))
 	console.HandleFunc("POST /api/access/{id}/{action}", auth.requireAdmin(auth.updateAccess(logger)))
-	console.HandleFunc("GET /api/deployments", auth.protect(grantedAccess, func(w http.ResponseWriter, r *http.Request, user consoleIdentity) {
+	listDeployments := auth.protect(grantedAccess, func(w http.ResponseWriter, r *http.Request, user consoleIdentity) {
 		relay.handleHistory(w, r, user.administrator)
-	}))
+	})
+	console.HandleFunc("GET /api/deployments", listDeployments)
+	// Compat for browsers with a legacy Nginx 301 (/api/deployments -> /api/deployments/) in disk cache.
+	console.HandleFunc("GET /api/deployments/{$}", listDeployments)
 	console.HandleFunc("POST /api/deployments/sync", auth.requireAdmin(ossSync.handleSync))
 	console.HandleFunc("POST /api/deployments/workflow", auth.protect(grantedAccess, dispatch.handle(logger)))
 	console.HandleFunc("POST /api/deployments/oss", auth.protect(grantedAccess, relay.handleOSS(cfg.manualOSS, outboundClient(uploadTimeout))))

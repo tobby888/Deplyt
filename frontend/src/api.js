@@ -18,7 +18,7 @@ export function githubLink(value) {
 }
 
 export async function api(path, options) {
-  const response = await fetch(path, options)
+  const response = await fetch(path, { cache: 'no-store', ...options })
   if (!response.ok) {
     const error = new Error((await response.text()).trim() || `请求失败（HTTP ${response.status}）`)
     error.status = response.status

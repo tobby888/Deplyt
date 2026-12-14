@@ -189,3 +189,36 @@ func TestSwitchBetweenJARAndNativeDeployments(t *testing.T) {
 		t.Fatalf("unexpected switch-to-native record: %+v", records[1])
 	}
 }
+
+func TestDeploymentsHistoryTrailingSlashRoute(t *testing.T) {
+	dir := t.TempDir()
+	store := history(dir)
+	r := &relay{history: store, logger: slog.New(slog.DiscardHandler)}
+	mux := http.NewServeMux()
+	listDeployments := func(w http.ResponseWriter, req *http.Request) {
+		r.handleHistory(w, req, administrator{ID: "1", Username: "admin"})
+	}
+	mux.HandleFunc("GET /api/deployments", listDeployments)
+	mux.HandleFunc("GET /api/deployments/{$}", listDeployments)
+	mux.HandleFunc("POST /api/deployments/sync", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	for _, path := range []string{"/api/deployments", "/api/deployments/"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+			t.Fatalf("GET %s returned %d: %s", path, w.Code, w.Body.String())
+		}
+	}
+	wUnknown := httptest.NewRecorder()
+	mux.ServeHTTP(wUnknown, httptest.NewRequest(http.MethodGet, "/api/deployments/unknown", nil))
+	if wUnknown.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/deployments/unknown returned %d, want 404", wUnknown.Code)
+	}
+	wSync := httptest.NewRecorder()
+	mux.ServeHTTP(wSync, httptest.NewRequest(http.MethodPost, "/api/deployments/sync", nil))
+	if wSync.Code != http.StatusNoContent {
+		t.Fatalf("POST /api/deployments/sync returned %d, want 204", wSync.Code)
+	}
+}

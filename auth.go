@@ -25,9 +25,11 @@ const (
 )
 
 type administrator struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
-	Admin    bool   `json:"admin,omitempty"`
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName,omitempty"`
+	Email       string `json:"email,omitempty"`
+	Admin       bool   `json:"admin,omitempty"`
 }
 
 type adminSession struct {

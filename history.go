@@ -319,7 +319,9 @@ func (s *relay) finishDeployment(w http.ResponseWriter, record deployment, err e
 		logger.Error("production deployment failed", "error", err)
 		status, message = "failed", "生产切换未获确认，请查看 Deplyt 日志"
 	}
-	if err := s.finishRecord(record, status, message); err != nil {
+	now := time.Now().UTC()
+	record.Status, record.Message, record.Finished = status, message, &now
+	if err := s.saveRecord(record); err != nil {
 		logger.Error("save deployment result", "error", err)
 		http.Error(w, "无法保存部署结果，请查看 Deplyt 日志", http.StatusInternalServerError)
 		return false
@@ -329,5 +331,8 @@ func (s *relay) finishDeployment(w http.ResponseWriter, record deployment, err e
 		return false
 	}
 	logger.Info("production deployment succeeded")
+	if s.notifySuccess != nil {
+		s.notifySuccess(record)
+	}
 	return true
 }

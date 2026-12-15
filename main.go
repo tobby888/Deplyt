@@ -54,12 +54,17 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	notifier, err := newMailNotifier(cfg.values, auth.origin, logger)
+	if err != nil {
+		return err
+	}
 	relay := &relay{
 		history:          store,
 		token:            cfg.token,
 		localDeploy:      cfg.production.isLocal(),
 		deploy:           cfg.production.deploy,
 		deployWithDBSync: cfg.production.deployWithOptions,
+		notifySuccess:    notifier.notifyAsync,
 		logger:           logger,
 		maxSize:          maxJARSize,
 	}

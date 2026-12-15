@@ -54,6 +54,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 | `GITHUB_TOKEN` | 仅在 Deplyt 后端使用，限定到 `tobby888/Photolib` 的细粒度 PAT。 |
 | `GITHUB_ACTIONS_TOKEN` | 限定到 PhotoLib 仓库、具有 `Actions: write` 权限的细粒度 PAT。启用控制台的手动工作流。 |
 | `DEPLOY_STATE_DIR` | 本地部署记录与访问权限目录。systemd 默认使用 `/var/lib/deplyt`，手动运行默认使用当前目录的 `data/`。配置 OSS 归档凭据后，Deplyt 会在启动时自动从 OSS 同步重建本地记录，并持续将最新状态镜像备份到 OSS。 |
+| `MAIL_SERVICE_URL`、`MAIL_SERVICE_TOKEN` | 可选。PhotolibMail 统一邮件服务的内网基地址（如 `http://127.0.0.1:8092`）与为 Deplyt 签发的 API Token。配置后在部署成功、版本切换/回滚成功时异步发送邮件通知（自动套用 PhotolibMail 中的 `deplyt.deploy.succeeded` / `deplyt.switch.succeeded` 模板，发送失败不影响部署结果）。 |
+| `DEPLOY_NOTIFY_EMAILS`、`DEPLOY_NOTIFY_OPERATOR` | 可选。部署/切换成功通知的固定收件邮箱列表（逗号分隔），以及是否自动一并通知触发切换/回滚的操作管理员本人（默认 `true`）。 |
 
 ## OSS 归档、自动状态同步、双模式切换与回滚
 

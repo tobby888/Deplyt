@@ -114,6 +114,7 @@ type relay struct {
 	putState         func(context.Context, string, []byte) error
 	deploy           func(context.Context, artifact, string, string, *slog.Logger) error
 	deployWithDBSync func(context.Context, artifact, string, string, dbSyncOptions, *slog.Logger) error
+	notifySuccess    func(deployment)
 	mu               sync.Mutex
 	history          history
 }

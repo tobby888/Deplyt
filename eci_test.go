@@ -1,7 +1,9 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,7 +30,8 @@ func eciRequest(binary []byte) *http.Request {
 	return r
 }
 
-func TestECIPublishesOnlyVerifiedWorkerToPrivateOSS(t *testing.T) {
+func testECIWorker(t *testing.T) []byte {
+	t.Helper()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "main.go")
 	if err := os.WriteFile(src, []byte("package main\nfunc main() {}\n"), 0600); err != nil {
@@ -44,7 +47,49 @@ func TestECIPublishesOnlyVerifiedWorkerToPrivateOSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := eciRequest(binary)
+	return binary
+}
+
+func testECIBundle(t *testing.T, worker []byte, change func(*tar.Header, []byte)) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, name := range []string{"ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libpthread.so.0",
+		"libdl.so.2", "libresolv.so.2", "libstdc++.so.6", "libgcc_s.so.1", "photolib-eci"} {
+		data := testECILibrary(name)
+		if name == "photolib-eci" {
+			data = worker
+		}
+		h := tar.Header{Name: name, Size: int64(len(data)), Mode: 0755, Typeflag: tar.TypeReg, Format: tar.FormatUSTAR}
+		if change != nil {
+			change(&h, data)
+		}
+		if h.Name == "" {
+			continue
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Size > 0 {
+			if _, err := tw.Write(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestECIPublishesOnlyVerifiedWorkerToPrivateOSS(t *testing.T) {
+	worker := testECIWorker(t)
+	bundle := testECIBundle(t, worker, nil)
+	request := eciRequest(bundle)
 	request.Header.Set("X-Artifact-Name", "../../other")
 	puts := 0
 	client := oss.NewClient(oss.LoadDefaultConfig().WithRegion("cn-hangzhou").
@@ -53,10 +98,10 @@ func TestECIPublishesOnlyVerifiedWorkerToPrivateOSS(t *testing.T) {
 		WithHttpClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			puts++
 			body, err := io.ReadAll(r.Body)
-			if err != nil || !bytes.Equal(body, binary) || r.Method != http.MethodPut ||
+			if err != nil || !bytes.Equal(body, bundle) || r.Method != http.MethodPut ||
 				r.URL.Host != "photolib-test.oss-cn-hangzhou-internal.aliyuncs.com" ||
-				r.URL.Path != "/deplyt/photolib/eci/photolib-eci-linux-amd64" ||
-				r.Header.Get("Content-Type") != "application/octet-stream" ||
+				r.URL.Path != "/deplyt/photolib/eci/photolib-eci-linux-amd64.tar.gz" ||
+				r.Header.Get("Content-Type") != "application/gzip" ||
 				r.Header.Get("x-oss-meta-sha256") != request.Header.Get("X-Artifact-SHA256") ||
 				r.Header.Get("x-oss-object-acl") != "private" || r.Header.Get("x-oss-forbid-overwrite") != "" {
 				t.Errorf("unexpected OSS request: %s %s", r.Method, r.URL)
@@ -77,16 +122,46 @@ func TestECIPublishesOnlyVerifiedWorkerToPrivateOSS(t *testing.T) {
 	}
 
 	w = httptest.NewRecorder()
-	wrongArch := bytes.ReplaceAll(binary, []byte("GOARCH=amd64"), []byte("GOARCH=arm64"))
-	mux.ServeHTTP(w, eciRequest(wrongArch))
+	wrongArch := bytes.ReplaceAll(worker, []byte("GOARCH=amd64"), []byte("GOARCH=arm64"))
+	mux.ServeHTTP(w, eciRequest(testECIBundle(t, wrongArch, nil)))
 	if w.Code != http.StatusUnprocessableEntity || puts != 1 {
 		t.Fatalf("wrong architecture reached OSS: status=%d, PUTs=%d", w.Code, puts)
 	}
 
 	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, eciRequest(binary))
+	mux.ServeHTTP(w, eciRequest(bundle))
 	if w.Code != http.StatusBadGateway || puts != 2 {
 		t.Fatalf("OSS failure: status=%d, PUTs=%d", w.Code, puts)
+	}
+}
+
+func TestECIRejectsInvalidBundles(t *testing.T) {
+	worker := testECIWorker(t)
+	for name, change := range map[string]func(*tar.Header, []byte){
+		"unsafe mode":     func(h *tar.Header, _ []byte) { h.Mode = 04755 },
+		"missing loader":  func(h *tar.Header, _ []byte) { h.Name = "" },
+		"unexpected path": func(h *tar.Header, _ []byte) { h.Name = "./" + h.Name },
+		"duplicate":       func(h *tar.Header, _ []byte) { h.Name = "libc.so.6" },
+		"symlink":         func(h *tar.Header, _ []byte) { h.Typeflag, h.Size, h.Linkname = tar.TypeSymlink, 0, "libc.so.6" },
+		"directory":       func(h *tar.Header, _ []byte) { h.Typeflag, h.Size = tar.TypeDir, 0 },
+		"empty library":   func(h *tar.Header, _ []byte) { h.Size = 0 },
+		"wrong arch":      func(_ *tar.Header, data []byte) { data[18] = 183 },
+		"non-ustar":       func(h *tar.Header, _ []byte) { h.Format = tar.FormatGNU },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bundle := testECIBundle(t, worker, func(h *tar.Header, data []byte) {
+				if h.Name == "ld-linux-x86-64.so.2" {
+					change(h, data)
+				}
+			})
+			if validECIBundle(bytes.NewReader(bundle)) {
+				t.Fatal("accepted invalid ECI bundle")
+			}
+		})
+	}
+	bundle := testECIBundle(t, worker, nil)
+	if validECIBundle(bytes.NewReader(bundle[:len(bundle)-1])) {
+		t.Fatal("accepted truncated gzip")
 	}
 }
 

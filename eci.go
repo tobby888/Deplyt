@@ -1,9 +1,13 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"debug/buildinfo"
+	"debug/elf"
 	"encoding/hex"
 	"io"
 	"log/slog"
@@ -11,14 +15,14 @@ import (
 )
 
 const (
-	eciBinaryName = "photolib-eci-linux-amd64"
-	eciObjectKey  = archivePrefix + "eci/" + eciBinaryName
+	eciBundleName = "photolib-eci-linux-amd64.tar.gz"
+	eciObjectKey  = archivePrefix + "eci/" + eciBundleName
 )
 
 func registerECI(mux *http.ServeMux, cfg config, logger *slog.Logger) {
 	if token := cfg.values["ECI_DEPLOY_TOKEN"]; token != "" {
 		// A worker release never locks, switches or restarts the PhotoLib service.
-		s := &relay{token: token, archive: cfg.archive.upload, logger: logger, maxSize: maxJARSize}
+		s := &relay{token: token, archive: cfg.archive.upload, logger: logger, maxSize: 64 << 20}
 		mux.HandleFunc("POST /v1/deploy/photolib-eci", s.handleECI)
 	}
 }
@@ -45,7 +49,7 @@ func (s *relay) handleECI(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.mu.Unlock()
 	logger := s.logger.With("run_id", runID, "commit", commit, "object", eciObjectKey)
-	staged, stageErr := stageArtifact(http.MaxBytesReader(w, r.Body, s.maxSize), eciBinaryName, artifactFormatECI, expectedSum, s.maxSize, logger)
+	staged, stageErr := stageArtifact(http.MaxBytesReader(w, r.Body, s.maxSize), eciBundleName, artifactFormatECI, expectedSum, s.maxSize, logger)
 	if stageErr != nil {
 		http.Error(w, stageErr.Error(), stageErr.status)
 		return
@@ -67,7 +71,54 @@ func (s *relay) handleECI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"object": eciObjectKey, "sha256": staged.sha256})
 }
 
+func validECIBundle(file io.Reader) bool {
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		return false
+	}
+	defer gz.Close()
+	required := map[string]bool{
+		"photolib-eci": true, "ld-linux-x86-64.so.2": true, "libc.so.6": true, "libm.so.6": true,
+		"libpthread.so.0": true, "libdl.so.2": true, "libresolv.so.2": true, "libstdc++.so.6": true, "libgcc_s.so.1": true,
+	}
+	// Bound the entire expanded stream, including tar headers and padding.
+	stream := &io.LimitedReader{R: gz, N: (128 << 20) + 1}
+	reader := tar.NewReader(stream)
+	for {
+		h, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		// BSD tar's space-terminated USTAR fields are reported as FormatUnknown.
+		if err != nil || (h.Format != tar.FormatUSTAR && h.Format != tar.FormatUnknown) ||
+			h.Typeflag != tar.TypeReg || h.Linkname != "" || (h.Mode != 0644 && h.Mode != 0755) ||
+			!required[h.Name] || h.Size <= 0 || h.Size > 64<<20 {
+			return false
+		}
+		delete(required, h.Name)
+		data := make([]byte, h.Size)
+		if _, err := io.ReadFull(reader, data); err != nil {
+			return false
+		}
+		if h.Name == "photolib-eci" {
+			if !validECIWorker(bytes.NewReader(data)) {
+				return false
+			}
+		} else if !validECILibrary(data) {
+			return false
+		}
+	}
+	// Read through the gzip checksum. Only zero padding may follow the tar.
+	padding, err := io.ReadAll(stream)
+	return err == nil && stream.N > 0 && len(required) == 0 && len(bytes.Trim(padding, "\x00")) == 0
+}
+
 func validECIWorker(file io.ReaderAt) bool {
+	exe, err := elf.NewFile(file)
+	if err != nil || exe.Class != elf.ELFCLASS64 || exe.Data != elf.ELFDATA2LSB ||
+		exe.Machine != elf.EM_X86_64 || (exe.Type != elf.ET_EXEC && exe.Type != elf.ET_DYN) {
+		return false
+	}
 	info, err := buildinfo.Read(file)
 	if err != nil {
 		return false

@@ -73,6 +73,9 @@ func run(logger *slog.Logger) error {
 	var ossSync *ossStateSyncer
 	if cfg.archive.uploadClient != nil {
 		relay.archive = cfg.archive.upload
+		if cfg.values["ECI_DEPLOY_TOKEN"] != "" {
+			relay.putECILibrary = cfg.archive.putECILibrary
+		}
 		relay.downloadURL = cfg.archive.downloadURL
 		relay.uploadURL = cfg.archive.uploadURL
 		relay.presignUploadURL = cfg.archive.presignArtifactUploadURL

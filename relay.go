@@ -106,6 +106,7 @@ type relay struct {
 	logger           *slog.Logger
 	localDeploy      bool
 	archive          func(context.Context, string, string, *os.File) error
+	putECILibrary    func(context.Context, string, []byte) error
 	downloadURL      func(context.Context, string) (string, error)
 	uploadURL        func(context.Context, string) (string, error)
 	presignUploadURL func(context.Context, string, string) (string, error)
@@ -348,6 +349,7 @@ func (s *relay) handleOSSObjectDeploy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	record.Archived = true
+	s.publishECILibraries(record, staged.file)
 	if !activate {
 		if err := s.finishRecord(record, "archived", ""); err != nil {
 			logger.Error("save archived status", "error", err)
@@ -396,11 +398,8 @@ func (e *stagingError) Error() string { return e.message }
 
 func stageArtifact(source io.Reader, name, format string, expectedSum []byte, maxSize int64, logger *slog.Logger) (artifact, *stagingError) {
 	pattern := "deplyt-*.jar"
-	switch format {
-	case artifactFormatNative:
+	if format == artifactFormatNative || format == artifactFormatECI {
 		pattern = "deplyt-*.tar.gz"
-	case artifactFormatECI:
-		pattern = "deplyt-eci-*"
 	}
 	file, err := os.CreateTemp("", pattern)
 	if err != nil {
@@ -435,8 +434,8 @@ func stageArtifact(source io.Reader, name, format string, expectedSum []byte, ma
 	}
 	switch format {
 	case artifactFormatECI:
-		if !validECIWorker(file) {
-			return artifact{}, &stagingError{"expected a Linux amd64 Go executable", http.StatusUnprocessableEntity}
+		if !validECIBundle(io.NewSectionReader(file, 0, size)) {
+			return artifact{}, &stagingError{"invalid PhotoLib ECI runtime bundle", http.StatusUnprocessableEntity}
 		}
 	case artifactFormatNative:
 		if err := validateNativeBundle(file); err != nil {
@@ -512,6 +511,7 @@ func (s *relay) publish(w http.ResponseWriter, ctx context.Context, staged artif
 		return false
 	}
 	record.Archived = true
+	s.publishECILibraries(record, staged.file)
 	if !activate {
 		if err := s.finishRecord(record, "archived", ""); err != nil {
 			logger.Error("save archived status", "error", err)

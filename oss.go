@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -113,7 +114,7 @@ func (a jarArchive) upload(ctx context.Context, key, sha256 string, file *os.Fil
 	if err != nil {
 		return err
 	}
-	_, err = a.activeServerClient().PutObject(ctx, &oss.PutObjectRequest{
+	request := &oss.PutObjectRequest{
 		Bucket:          oss.Ptr(a.bucket),
 		Key:             oss.Ptr(key),
 		ContentLength:   oss.Ptr(info.Size()),
@@ -122,7 +123,30 @@ func (a jarArchive) upload(ctx context.Context, key, sha256 string, file *os.Fil
 		Acl:             oss.ObjectACLPrivate,
 		Metadata:        map[string]string{"sha256": sha256},
 		Body:            file,
+	}
+	if key == eciObjectKey {
+		request.ForbidOverwrite = nil
+	}
+	_, err = a.activeServerClient().PutObject(ctx, request)
+	return err
+}
+
+func (a jarArchive) putECILibrary(ctx context.Context, name string, data []byte) error {
+	sum := fmt.Sprintf("%x", sha256.Sum256(data))
+	_, err := a.activeServerClient().PutObject(ctx, &oss.PutObjectRequest{
+		Bucket:          oss.Ptr(a.bucket),
+		Key:             oss.Ptr(archivePrefix + "eci/native/" + sum + "/" + name),
+		ContentLength:   oss.Ptr(int64(len(data))),
+		ContentType:     oss.Ptr("application/octet-stream"),
+		ForbidOverwrite: oss.Ptr("true"),
+		Acl:             oss.ObjectACLPrivate,
+		Metadata:        map[string]string{"sha256": sum},
+		Body:            bytes.NewReader(data),
 	})
+	var serviceError *oss.ServiceError
+	if errors.As(err, &serviceError) && serviceError.Code == "FileAlreadyExists" {
+		return nil // Already published by an earlier JAR with identical library bytes.
+	}
 	return err
 }
 

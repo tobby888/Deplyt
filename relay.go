@@ -27,6 +27,7 @@ import (
 const (
 	artifactFormatJAR    = "jar"
 	artifactFormatNative = "native"
+	artifactFormatECI    = "eci"
 )
 
 var (
@@ -105,6 +106,7 @@ type relay struct {
 	logger           *slog.Logger
 	localDeploy      bool
 	archive          func(context.Context, string, string, *os.File) error
+	putECILibrary    func(context.Context, string, []byte) error
 	downloadURL      func(context.Context, string) (string, error)
 	uploadURL        func(context.Context, string) (string, error)
 	presignUploadURL func(context.Context, string, string) (string, error)
@@ -347,6 +349,7 @@ func (s *relay) handleOSSObjectDeploy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	record.Archived = true
+	s.publishECILibraries(record, staged.file)
 	if !activate {
 		if err := s.finishRecord(record, "archived", ""); err != nil {
 			logger.Error("save archived status", "error", err)
@@ -395,7 +398,7 @@ func (e *stagingError) Error() string { return e.message }
 
 func stageArtifact(source io.Reader, name, format string, expectedSum []byte, maxSize int64, logger *slog.Logger) (artifact, *stagingError) {
 	pattern := "deplyt-*.jar"
-	if format == artifactFormatNative {
+	if format == artifactFormatNative || format == artifactFormatECI {
 		pattern = "deplyt-*.tar.gz"
 	}
 	file, err := os.CreateTemp("", pattern)
@@ -429,12 +432,17 @@ func stageArtifact(source io.Reader, name, format string, expectedSum []byte, ma
 	if len(expectedSum) > 0 && subtle.ConstantTimeCompare(actualSum, expectedSum) != 1 {
 		return artifact{}, &stagingError{"artifact SHA-256 mismatch", http.StatusUnprocessableEntity}
 	}
-	if format == artifactFormatNative {
+	switch format {
+	case artifactFormatECI:
+		if !validECIBundle(io.NewSectionReader(file, 0, size)) {
+			return artifact{}, &stagingError{"invalid PhotoLib ECI runtime bundle", http.StatusUnprocessableEntity}
+		}
+	case artifactFormatNative:
 		if err := validateNativeBundle(file); err != nil {
 			logger.Warn("invalid PhotoLib native bundle", "error", err)
 			return artifact{}, &stagingError{"invalid PhotoLib native bundle", http.StatusUnprocessableEntity}
 		}
-	} else {
+	default:
 		if err := validateJAR(file, size); err != nil {
 			logger.Warn("invalid PhotoLib JAR", "error", err)
 			return artifact{}, &stagingError{"invalid PhotoLib JAR", http.StatusUnprocessableEntity}
@@ -503,6 +511,7 @@ func (s *relay) publish(w http.ResponseWriter, ctx context.Context, staged artif
 		return false
 	}
 	record.Archived = true
+	s.publishECILibraries(record, staged.file)
 	if !activate {
 		if err := s.finishRecord(record, "archived", ""); err != nil {
 			logger.Error("save archived status", "error", err)

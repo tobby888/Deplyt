@@ -292,6 +292,7 @@ func (s *relay) handleActivateRecord(w http.ResponseWriter, r *http.Request, adm
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), deployTimeout)
 	defer cancel()
+	s.publishECILibraries(record, nil)
 	if !s.apply(w, ctx, record) {
 		return
 	}

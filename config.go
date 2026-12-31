@@ -146,6 +146,14 @@ func loadConfig(path string) (config, error) {
 			return config{}, err
 		}
 	}
+	if eciToken := values["ECI_DEPLOY_TOKEN"]; eciToken != "" {
+		if len(eciToken) < 32 || strings.ContainsAny(eciToken, " \t\r\n") || eciToken == token {
+			return config{}, errors.New("ECI_DEPLOY_TOKEN must be distinct from DEPLOY_TOKEN and have at least 32 characters and no whitespace")
+		}
+		if archive.uploadClient == nil {
+			return config{}, errors.New("ECI_DEPLOY_TOKEN requires OSS archive credentials")
+		}
+	}
 	var adminID int64
 	if value := values["DEPLOY_ADMIN_PHOTOLIB_ID"]; value != "" {
 		adminID, err = strconv.ParseInt(value, 10, 64)

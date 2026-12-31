@@ -73,6 +73,9 @@ func run(logger *slog.Logger) error {
 	var ossSync *ossStateSyncer
 	if cfg.archive.uploadClient != nil {
 		relay.archive = cfg.archive.upload
+		if cfg.values["ECI_DEPLOY_TOKEN"] != "" {
+			relay.putECILibrary = cfg.archive.putECILibrary
+		}
 		relay.downloadURL = cfg.archive.downloadURL
 		relay.uploadURL = cfg.archive.uploadURL
 		relay.presignUploadURL = cfg.archive.presignArtifactUploadURL
@@ -110,6 +113,7 @@ func run(logger *slog.Logger) error {
 	})
 	mux.HandleFunc("POST /v1/deploy/photolib/upload-url", relay.handleUploadURL)
 	mux.HandleFunc("POST /v1/deploy/photolib", relay.handleDeploy)
+	registerECI(mux, cfg, logger)
 	console := http.NewServeMux()
 	github := openGitHubSync(newGitHub(cfg.values["GITHUB_TOKEN"]), string(store), logger)
 	dispatch := &workflowDispatch{endpoint: photoLibAPI, token: cfg.values["GITHUB_ACTIONS_TOKEN"], client: outboundClient(12 * time.Second)}

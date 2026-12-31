@@ -32,6 +32,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 | 配置 | 用途 |
 | --- | --- |
 | `DEPLOY_TOKEN` | 部署接口令牌。可用 `openssl rand -hex 32` 生成，和 Actions Secret 使用同一个值。 |
+| `ECI_DEPLOY_TOKEN` | 可选。PhotolibECI 发布专用令牌，至少 32 个字符且无空白，必须与 `DEPLOY_TOKEN` 不同。留空时关闭 ECI 发布入口。 |
 | `DEPLOY_LISTEN_ADDR` | 监听地址，默认 `127.0.0.1:8080`，供同机 HTTPS 反向代理使用。 |
 | `PRODUCTION_DEPLOY_MODE` | 生产执行模式：`local`（同机直接执行本机命令，未填 `PRODUCTION_SSH_HOST` 时的默认值）或 `ssh`（远程 SSH 中转机）。 |
 | `PRODUCTION_DEPLOY_DIR` | PhotoLib 生产安装目录，默认 `/opt/Photolib`。 |
@@ -154,6 +155,24 @@ location = /v1/deploy/photolib {
 3. `POST /v1/deploy/photolib`：携带 `Authorization: Bearer <token>` 与 `Content-Type: application/json`，请求体包含 `object`、`name`、`format`（`jar` 或 `native`）、`runId`、`commit` 及可选的 `activate`（默认 `true`）。Deplyt 从 OSS 拉取产物、自动计算真实 SHA-256 并校验 JAR / 原生发布包结构，通过 OSS `CopyObject` 归档为规范对象键并记录到本地数据库与 OSS 状态镜像；若 `activate=true`，直接在本机（或远程 SSH）执行切换重启并返回 JSON 结果。
 
 单实例串行处理部署，正在处理时的新请求返回 `409`。通过校验的请求会继续执行，即使调用方断开。网络中断时可在 `journalctl -u deplyt` 中用 `run_id` 核实部署结果，再决定是否重跑工作流。
+
+## 连接 PhotolibECI 的 GitHub Actions
+
+1. 在 Deplyt 配置上述 OSS 归档凭据。在 `.env` 中将 `openssl rand -hex 32` 生成的独立令牌填入 `ECI_DEPLOY_TOKEN`，重启 Deplyt。
+2. 在 HTTPS 反向代理中复制上方 `location = /v1/deploy/photolib` 配置块，副本的路径改为 `/v1/deploy/photolib-eci`，将请求体上限设为 64 MiB。
+3. 在 `tobby888/PhotolibECI` 仓库设置 Actions 变量 `PHOTOLIB_DEPLOY_URL`（Deplyt 的 HTTPS 基地址）及 Secret `ECI_DEPLOY_TOKEN`（与中转机一致）。合并到 `main` 和直接推送均由 `push` 事件触发一次发布。PR 检查不使用上传令牌。
+
+工作流通过 `POST /v1/deploy/photolib-eci` 发送 Linux amd64 运行包的原始字节。请求头包含 `Authorization: Bearer <ECI_DEPLOY_TOKEN>`、`X-Artifact-SHA256`、`X-Deploy-Run-ID` 和 `X-Deploy-Commit`（40 位提交 SHA）。Deplyt 校验整包摘要、Go 构建目标和运行库架构，通过一次私有 OSS PUT 更新固定对象 `deplyt/photolib/eci/photolib-eci-linux-amd64.tar.gz`，同时写入 `x-oss-meta-sha256`。成功返回 200 和含 `object`、`sha256` 的 JSON。并发上传返回 409。
+
+运行包使用 `tar --format=ustar -czf`，压缩后最多 64 MiB，解压后含文件头和填充最多 128 MiB，单文件最多 64 MiB。包中只能有以下 9 个非空普通文件，权限为 `0644` 或 `0755`，均位于根目录，文件名无 `./` 前缀。打包时需用 `cp -L` 复制符号链接指向的实际文件。
+
+- Go 工作进程 `photolib-eci`。
+- 动态加载器 `ld-linux-x86-64.so.2`。
+- Ubuntu 运行库 `libc.so.6`、`libm.so.6`、`libpthread.so.0`、`libdl.so.2`、`libresolv.so.2`、`libstdc++.so.6` 和 `libgcc_s.so.1`。
+
+配置 `ECI_DEPLOY_TOKEN` 后，Deplyt 还会在归档 PhotoLib JAR 时，从 JAR 的 `BOOT-INF/classes/native/linux-x86_64/` 提取 `libphotolib-image.so` 和 `libvips-cpp.so.8.18.3`，将每个库发布为私有对象 `deplyt/photolib/eci/native/<该库的完整 SHA-256>/<文件名>`。边缘上传、直接上传、手动 OSS 部署复用已校验的暂存 JAR。历史切换和回滚时，后台任务重新读取目标 JAR 并核对归档摘要。旧 JAR 未包含这对库时跳过，原生包不参与。库发布独立在后台执行，失败仅写日志，不影响主站部署。若需要补发，恢复 OSS 权限后可重新部署同一 JAR。
+
+Deplyt 现有的 `deplyt/photolib/*` 权限已覆盖上述对象。为 PhotoLib 的 ECI 凭据授予 `deplyt/photolib/eci/*` 的 `oss:GetObject`。新实例通过内网签名地址下载最新工作进程和与运行中 JAR 摘要匹配的库。单独上传工作进程不会重启主服务或切换 JAR、原生包。
 
 ## 本地验证
 

@@ -27,6 +27,7 @@ import (
 const (
 	artifactFormatJAR    = "jar"
 	artifactFormatNative = "native"
+	artifactFormatECI    = "eci"
 )
 
 var (
@@ -395,8 +396,11 @@ func (e *stagingError) Error() string { return e.message }
 
 func stageArtifact(source io.Reader, name, format string, expectedSum []byte, maxSize int64, logger *slog.Logger) (artifact, *stagingError) {
 	pattern := "deplyt-*.jar"
-	if format == artifactFormatNative {
+	switch format {
+	case artifactFormatNative:
 		pattern = "deplyt-*.tar.gz"
+	case artifactFormatECI:
+		pattern = "deplyt-eci-*"
 	}
 	file, err := os.CreateTemp("", pattern)
 	if err != nil {
@@ -429,12 +433,17 @@ func stageArtifact(source io.Reader, name, format string, expectedSum []byte, ma
 	if len(expectedSum) > 0 && subtle.ConstantTimeCompare(actualSum, expectedSum) != 1 {
 		return artifact{}, &stagingError{"artifact SHA-256 mismatch", http.StatusUnprocessableEntity}
 	}
-	if format == artifactFormatNative {
+	switch format {
+	case artifactFormatECI:
+		if !validECIWorker(file) {
+			return artifact{}, &stagingError{"expected a Linux amd64 Go executable", http.StatusUnprocessableEntity}
+		}
+	case artifactFormatNative:
 		if err := validateNativeBundle(file); err != nil {
 			logger.Warn("invalid PhotoLib native bundle", "error", err)
 			return artifact{}, &stagingError{"invalid PhotoLib native bundle", http.StatusUnprocessableEntity}
 		}
-	} else {
+	default:
 		if err := validateJAR(file, size); err != nil {
 			logger.Warn("invalid PhotoLib JAR", "error", err)
 			return artifact{}, &stagingError{"invalid PhotoLib JAR", http.StatusUnprocessableEntity}
